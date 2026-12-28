@@ -1,0 +1,23 @@
+Keyhole
+Copyright (c) 2026 Zexyen
+
+Keyhole's own code is under the MIT License, see LICENSE.
+
+Parts of it are adapted from OpenKH, which is under the Apache License 2.0, see
+licenses/OpenKH.txt. They were rewritten in Rust and changed:
+
+- src/hook.rs and src/plugins.rs: running plugins and LuaBackend, from OpenKh.Research.Panacea
+- src/pkg.rs and src/sbox.in: decrypting the archives, from OpenKh.Egs
+- src/recipe/: the mod.yml methods and the names, codes and layouts of the game's data, from
+  OpenKh.Patcher, OpenKh.Kh2 and OpenKh.Command.Bdxio
+
+The AppImage also contains the libraries listed in licenses/crates/crates.txt, with their license
+files next to it. Those without a license file are used under the Apache License 2.0.
+
+OpenKH's notice:
+
+OpenKH - Open Kingdom Hearts Research and Development
+Copyright 2019-2022 OpenKH Team and Contributors
+
+This product includes software developed at
+The OpenKH GitHub Repository (https://git.openkh.dev/).
