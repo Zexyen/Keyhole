@@ -57,6 +57,15 @@ fn field<'a>(height: f32, text: &'a mut String, hint: &str) -> TextEdit<'a> {
     TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY).min_size(vec2(0.0, height)).align(egui::Align2::LEFT_CENTER)
 }
 
+fn launch_option(ui: &mut egui::Ui) {
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Copy").clicked() {
+            ui.ctx().copy_text(LAUNCH.into());
+        }
+        ui.code(LAUNCH);
+    });
+}
+
 struct Manager {
     game: String,
     /// The DLL shipped next to the manager.
@@ -210,8 +219,9 @@ impl Manager {
             Ok(Some(p)) => {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Set up").clicked() {
-                        let r = mods::set_up(&self.game(), self.dll.as_deref());
-                        self.done(r.map(|()| "The game is ready for mods".into()));
+                        let (game, dll) = (self.game(), self.dll.clone());
+                        self.message = Ok("Setting up...".into());
+                        self.start(ui.ctx(), move || mods::set_up(&game, dll.as_deref()).map(|()| "Set up is done".into()));
                     }
                     ui.colored_label(ui.visuals().warn_fg_color, p);
                 });
@@ -220,6 +230,15 @@ impl Manager {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
         }
+        if self.needs_launch_option() {
+            ui.label("Mods only load with this launch option. In Steam, right-click the game, choose Properties, and paste it under Launch Options:");
+            launch_option(ui);
+            ui.weak("This goes away once the game has started with it.");
+        }
+    }
+
+    fn needs_launch_option(&self) -> bool {
+        cfg!(target_os = "linux") && self.problem.is_ok() && mods::never_ran(&self.game())
     }
 
     fn actions(&mut self, ui: &mut egui::Ui) {
@@ -261,14 +280,9 @@ impl Manager {
         if !ready {
             return;
         }
-        if cfg!(target_os = "linux") {
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(LAUNCH.into());
-                }
-                ui.label("Steam launch option:");
-                ui.code(LAUNCH);
-            });
+        if cfg!(target_os = "linux") && !self.needs_launch_option() {
+            ui.label("Steam launch option:");
+            launch_option(ui);
         }
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open mods folder").clicked() {
