@@ -294,8 +294,7 @@ impl Overlay {
         const PLACE: i32 = 0xff_ffff;
         let kh1 = self.archives.game == "kh1";
         let replace = |a: &Asset| match hd.remove(&a.name.to_lowercase()) {
-            // The game's own number is right as long as the size is the same, even where two would fit.
-            Some(p) if kh1 && a.target != -1 && dds_size(&p) != dds_size(a) => {
+            Some(p) if kh1 && a.target != -1 && !self.keeps_number(a, &p) => {
                 let target = self.size_number(&p).map_or(a.target, |n| a.target & PLACE | n);
                 Asset { target, ..p }
             }
@@ -319,6 +318,15 @@ impl Overlay {
             out.push(Asset { target, ..p });
         }
         out
+    }
+
+    /// Whether KH1's own size number still suits an image a mod replaces. Keep it whenever it fits, as a face and its
+    /// blink image have to be scaled the same. I gave Sora half-size ones with the number looked up again like Panacea
+    /// does, and his whole head went gray on every blink.
+    fn keeps_number(&self, old: &Asset, new: &Asset) -> bool {
+        let ps2 = self.archives.sizes.get((old.target as u32 >> 24) as usize);
+        let fits = |[h, w]: [i32; 2]| ps2.is_some_and(|[y, x]| [1, 2, 4, 8].iter().any(|s| y * s == h && x * s == w));
+        dds_size(new).is_none_or(fits) || dds_size(new) == dds_size(old)
     }
 
     /// KH1 keeps a number for the PS2 texture's size in a target's top byte, and scales the HD one by it.
@@ -486,6 +494,9 @@ mod tests {
         let game = [asset("-1c3.dds", 0x20001c3, dds(512, 512)), asset("-1c4.dds", 0x1c4, dds(512, 512)), asset("-0.cvbl", -1, vec![0; 2])];
         let same = attached("kh1", &game, &[asset("-1c3.dds", 0, dds(512, 512))]);
         assert_eq!(same[0], row("-1c3.dds", 0x20001c3, 20), "same size, same number");
+        let large = [asset("-1c0.dds", 0x20001c0, dds(1024, 1024))];
+        let half = attached("kh1", &large, &[asset("-1c0.dds", 0, dds(512, 512))]);
+        assert_eq!(half, [row("-1c0.dds", 0x20001c0, 20)], "still twice the PS2 size, same number");
         let new = [asset("-1c3.dds", 0, dds(512, 1024)), asset("-1C4.png", 0, vec![0; 3]), asset("-9.cvbl", 0, vec![0; 3]), asset("odd.dds", 0, vec![])];
         let want = [row("-1c3.dds", 0x10001c3, 20), row("-0.cvbl", -1, 2), row("-1C4.png", 0x1c4, 3), row("-9.cvbl", -1, 3)];
         assert_eq!(attached("kh1", &game, &new), want);

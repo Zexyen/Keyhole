@@ -78,7 +78,7 @@ mod changed those pixels and has no HD version, the old HD texture is dropped so
 That's how it works for KH2 and Birth by Sleep. KH1, Re:Chain of Memories and Dream Drop Distance go by the asset's
 name, so Keyhole does what Panacea does there: a mod's asset replaces the one with the same name or is added, and the
 others stay. KH1 also stores the size of the PS2 texture with each image. Keyhole looks it up in a list in the game's
-exe when a mod's image has a different size.
+exe when a mod's image no longer fits the size the game has for it.
 
 ### When something goes wrong
 
