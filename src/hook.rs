@@ -1,7 +1,9 @@
+use crate::plugins;
 use crate::vfs::Vfs;
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -9,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 unsafe extern "system" {
     fn GetModuleHandleA(name: *const c_char) -> *mut u8;
     fn LoadLibraryA(name: *const c_char) -> *mut u8;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut u8;
     fn GetProcAddress(module: *mut u8, name: *const c_char) -> *const c_void;
     fn GetSystemDirectoryA(buf: *mut u8, len: u32) -> u32;
     fn VirtualProtect(at: *mut c_void, len: usize, new: u32, old: *mut u32) -> i32;
@@ -76,6 +79,105 @@ unsafe fn import(base: *mut u8, name: &CStr) -> Option<*mut *const c_void> {
     }
 }
 
+type Init = unsafe extern "C" fn(*const u16);
+type OnFrame = unsafe extern "C" fn();
+type GameFrame = unsafe extern "C" fn(*mut c_void) -> i32;
+static FRAME: OnceLock<(GameFrame, Vec<OnFrame>)> = OnceLock::new();
+
+unsafe extern "C" fn frame(app: *mut c_void) -> i32 {
+    let (game, mods) = FRAME.get().unwrap();
+    unsafe {
+        mods.iter().for_each(|f| f());
+        game(app)
+    }
+}
+
+fn wide(p: &Path) -> Vec<u16> {
+    p.as_os_str().encode_wide().chain([0]).collect()
+}
+
+unsafe fn load(dll: &Path, log: &dyn Fn(&str)) -> Option<*mut u8> {
+    // 8 is LOAD_WITH_ALTERED_SEARCH_PATH: a plugin finds the DLLs it needs next to it.
+    let module = unsafe { LoadLibraryExW(wide(dll).as_ptr(), std::ptr::null_mut(), 8) };
+    if module.is_null() {
+        log(&format!("{} did not load: {}", dll.display(), io::Error::last_os_error()));
+        return None;
+    }
+    log(&format!("loaded {}", dll.display()));
+    Some(module)
+}
+
+/// Starts LuaBackend and the plugins of mods, in the order and at the time Panacea does.
+unsafe fn start_plugins(base: *mut u8, root: &Path, game: &str, log: &dyn Fn(&str)) {
+    let dir = root.join("keyhole").join(game);
+    if let Err(e) = plugins::stage(&root.join("mods"), game, &dir, log) {
+        return log(&format!("no plugins or scripts loaded: {e}"));
+    }
+    let files = |sub: &str, ext: &str| {
+        let entries = std::fs::read_dir(dir.join(sub)).into_iter().flatten().filter_map(|e| Some(e.ok()?.path()));
+        let mut found: Vec<_> = entries.filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case(ext))).collect();
+        found.sort();
+        found
+    };
+    let (lua, toml) = (root.join("LuaBackend.dll"), root.join("LuaBackend.toml"));
+    if !files("scripts", "lua").is_empty() {
+        let add = || {
+            let old = std::fs::read_to_string(&toml)?;
+            let new = plugins::add_scripts(&old, game, &dir.join("scripts")).ok_or(io::ErrorKind::InvalidData)?;
+            if new != old {
+                std::fs::write(toml.with_extension("new"), new)?;
+                std::fs::rename(toml.with_extension("new"), &toml)?;
+            }
+            io::Result::Ok(())
+        };
+        if !lua.is_file() {
+            log("the mods have Lua scripts, but LuaBackend.dll is not in the game folder");
+        } else if let Err(e) = add() {
+            log(&format!("add {} to LuaBackend.toml by hand: {e}", dir.join("scripts").display()));
+        }
+    }
+    unsafe {
+        if lua.is_file() {
+            load(&lua, log);
+        }
+        let dlls = files("dll", "dll");
+        if dlls.is_empty() {
+            return;
+        }
+        let int = |o: usize| base.add(o).cast::<u32>().read_unaligned() as usize;
+        let pe = int(0x3c);
+        // Panacea leaves the game's code and constants writable, so plugins may count on it.
+        for s in (0..int(pe + 4) >> 16).map(|i| pe + 24 + (int(pe + 20) & 0xffff) + i * 40) {
+            // The section flags for executable and writable, then PAGE_EXECUTE_WRITECOPY and PAGE_WRITECOPY.
+            let (flags, mut old) = (int(s + 36), 0);
+            if flags >> 31 == 0 {
+                let new = if flags & 0x2000_0000 != 0 { 0x80 } else { 0x08 };
+                VirtualProtect(base.add(int(s + 12)).cast(), int(s + 8), new, &mut old);
+            }
+        }
+        let modules: Vec<_> = dlls.iter().filter_map(|p| load(p, log)).collect();
+        let find = |name: &CStr| {
+            let found = modules.iter().map(|m| GetProcAddress(*m, name.as_ptr()));
+            found.filter(|f| !f.is_null()).collect::<Vec<_>>()
+        };
+        for f in find(c"OnInit") {
+            std::mem::transmute::<*const c_void, Init>(f)(wide(&dir).as_ptr());
+        }
+        let on_frame = find(c"OnFrame");
+        if on_frame.is_empty() {
+            return;
+        }
+        let image = std::slice::from_raw_parts(base, int(pe + 80));
+        let Some(slot) = plugins::frame_slot(image, base as u64) else {
+            return log("plugins won't run every frame: this version of the game is not supported");
+        };
+        let slot = base.add(slot).cast::<GameFrame>();
+        let on_frame = on_frame.into_iter().map(|f| std::mem::transmute::<*const c_void, OnFrame>(f)).collect();
+        let _ = FRAME.set((*slot, on_frame));
+        *slot = frame;
+    }
+}
+
 unsafe fn install() -> Option<()> {
     unsafe {
         let base = GetModuleHandleA(std::ptr::null());
@@ -85,11 +187,11 @@ unsafe fn install() -> Option<()> {
         let exe = std::env::current_exe().ok()?;
         let root = exe.parent()?;
         let file = File::create(root.join("keyhole.log")).ok().map(Mutex::new);
-        let log = move |m: &str| {
+        let log: &'static (dyn Fn(&str) + Send + Sync) = Box::leak(Box::new(move |m: &str| {
             if let Some(f) = &file {
                 let _ = writeln!(f.lock().unwrap(), "{m}");
             }
-        };
+        }));
         log(&format!("hooked {}", exe.display()));
         let _ = VFS.set(Vfs::new(root.join("mods"), Box::new(log)));
         let _ = REAL.set(Real {
@@ -109,6 +211,9 @@ unsafe fn install() -> Option<()> {
             VirtualProtect(at.cast(), 8, 4, &mut old);
             *at = hook;
             VirtualProtect(at.cast(), 8, old, &mut old);
+        }
+        if let Some(game) = plugins::game(&exe) {
+            start_plugins(base, root, game, log);
         }
         Some(())
     }

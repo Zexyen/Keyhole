@@ -20,6 +20,8 @@ pub type Res<T> = Result<T, String>;
 pub enum Change {
     /// The mod ships the file.
     File(PathBuf),
+    /// The mod ships the file as it is stored in an archive, HD assets included.
+    Raw(PathBuf),
     /// Use another of the game's own files.
     Internal(String),
     Recipe(Arc<Recipe>),
