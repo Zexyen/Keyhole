@@ -5,9 +5,11 @@ mod pad;
 mod play;
 mod update;
 
+use dinput8::games::{GAMES, Game};
+use dinput8::overlay::list_dir;
 use eframe::egui::{self, Align, Button, Color32, FocusDirection, Id, Key, Layout, Response, RichText, ScrollArea, Stroke, TextEdit, vec2};
 use icons::Icons;
-use mods::{Mod, is_game};
+use mods::{Mod, RELEASES, is_game, release};
 use pad::Pad;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -86,7 +88,10 @@ fn background<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T +
 }
 
 struct Manager {
-    game: String,
+    /// The game whose mods are showing.
+    game: &'static Game,
+    /// Where each of `RELEASES` is installed.
+    folders: [String; 2],
     /// The DLL shipped next to the manager.
     dll: Option<Vec<u8>>,
     problem: Result<Option<&'static str>, String>,
@@ -100,8 +105,8 @@ struct Manager {
     /// The version of Keyhole that is newer than this one.
     update: Option<String>,
     newer: Option<Receiver<Option<String>>>,
-    /// The folder dialog that is open. It sends nothing when cancelled.
-    picking: Option<Receiver<PathBuf>>,
+    /// The folder dialog that is open, and which release it's for. It sends nothing when cancelled.
+    picking: Option<(usize, Receiver<PathBuf>)>,
     /// The mod waiting for a yes or no, and the button that asked.
     removing: Option<(usize, Id)>,
     /// Gets the focus back once the question is gone.
@@ -127,9 +132,10 @@ struct Manager {
 }
 
 impl Manager {
-    fn new(game: String, dll: Option<Vec<u8>>, pad: Receiver<Pad>) -> Self {
+    fn new(game: &'static Game, folders: [String; 2], dll: Option<Vec<u8>>, pad: Receiver<Pad>) -> Self {
         let mut m = Self {
             game,
+            folders,
             dll,
             problem: Ok(None),
             mods: vec![],
@@ -160,29 +166,44 @@ impl Manager {
 
     fn open(cc: &eframe::CreationContext) -> Self {
         let here = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf())).unwrap_or_default();
-        let saved = || cc.storage.and_then(|s| s.get_string("game")).filter(|g| !g.is_empty());
-        let found = || mods::find_game().map(|g| g.display().to_string());
-        let game = if is_game(&here) { here.display().to_string() } else { saved().or_else(found).unwrap_or_default() };
-        let mut m = Self::new(game, fs::read(here.join("dinput8.dll")).ok(), pad::listen(cc.egui_ctx.clone()));
+        let saved = |key: &str| cc.storage.and_then(|s| s.get_string(key)).filter(|v| !v.is_empty());
+        // One game stands for its release, because they are always installed together.
+        let folder = |of: &Game| {
+            let found = || mods::find_game(of).map(|g| g.display().to_string());
+            let known = || saved(RELEASES[release(of)].key).or_else(found).unwrap_or_default();
+            if is_game(&here, of) { here.display().to_string() } else { known() }
+        };
+        let [_, _, kh2, _, kh3d] = &GAMES;
+        let last = saved("selected").and_then(|id| GAMES.iter().find(|g| g.id == id));
+        let mut m = Self::new(last.unwrap_or(kh2), [folder(kh2), folder(kh3d)], fs::read(here.join("dinput8.dll")).ok(), pad::listen(cc.egui_ctx.clone()));
         if update::appimage().is_some() {
             m.newer = Some(background(&cc.egui_ctx, update::newer));
         }
         m
     }
 
-    fn game(&self) -> PathBuf {
-        self.game.trim().into()
+    fn folder(&self) -> PathBuf {
+        self.folders[release(self.game)].trim().into()
     }
 
-    fn folder(&self) -> PathBuf {
-        self.game().join("mods")
+    fn mods_folder(&self) -> PathBuf {
+        list_dir(&self.folder().join("mods"), self.game.id)
+    }
+
+    fn ready(&self) -> bool {
+        is_game(&self.folder(), self.game)
+    }
+
+    fn reload(&mut self) {
+        self.icons = Icons::new();
+        self.done(Ok(String::new()));
     }
 
     fn refresh(&mut self) {
         self.mods.clear();
-        if is_game(&self.game()) {
-            self.problem = mods::problem(&self.game(), self.dll.as_deref());
-            match mods::list(&self.folder()) {
+        if self.ready() {
+            self.problem = mods::problem(&self.folder(), self.dll.as_deref());
+            match mods::list(&self.mods_folder(), self.game) {
                 Ok(l) => self.mods = l,
                 Err(e) => self.message = Err(e),
             }
@@ -202,7 +223,7 @@ impl Manager {
     /// Runs beside the window, which would look frozen while it waits for the dialog.
     fn pick_folder(&mut self, ctx: &egui::Context) {
         let (tx, rx) = channel();
-        let (ctx, start) = (ctx.clone(), self.game());
+        let (ctx, start) = (ctx.clone(), self.folder());
         thread::spawn(move || {
             let mut dialog = rfd::FileDialog::new().set_title("Choose the game folder");
             if start.is_dir() {
@@ -214,7 +235,7 @@ impl Manager {
             drop(tx);
             ctx.request_repaint();
         });
-        self.picking = Some(rx);
+        self.picking = Some((release(self.game), rx));
     }
 
     /// Steam's on-screen keyboard only opens by itself for apps that ask for it.
@@ -228,7 +249,8 @@ impl Manager {
     }
 
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        let ready = is_game(&self.game());
+        self.games(ui);
+        let ready = self.ready();
         if ready {
             self.actions(ui);
         }
@@ -252,7 +274,7 @@ impl Manager {
             self.settings(ui, ready);
         }
         if !ready {
-            ui.label("Choose the folder the game is installed in, the one with KINGDOM HEARTS II FINAL MIX.exe.");
+            ui.label(format!("Choose the folder {} is installed in, the one with {}.", self.game.title, self.game.exe));
             return;
         }
         match self.problem.clone() {
@@ -260,7 +282,7 @@ impl Manager {
             Ok(Some(p)) => {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Set up").clicked() {
-                        let (game, dll) = (self.game(), self.dll.clone());
+                        let (game, dll) = (self.folder(), self.dll.clone());
                         self.message = Ok("Setting up...".into());
                         self.start(ui.ctx(), move || mods::set_up(&game, dll.as_deref()).map(|()| "Set up is done".into()));
                     }
@@ -279,21 +301,34 @@ impl Manager {
     }
 
     fn needs_launch_option(&self) -> bool {
-        cfg!(target_os = "linux") && self.problem.is_ok() && mods::never_ran(&self.game())
+        cfg!(target_os = "linux") && self.problem.is_ok() && mods::never_ran(&self.folder())
+    }
+
+    /// Buttons instead of a menu, so a controller or a finger gets to any game in one go.
+    fn games(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for game in &GAMES {
+                let now = game.id == self.game.id;
+                if ui.add(Button::selectable(now, game.title)).clicked() && !now {
+                    self.game = game;
+                    self.reload();
+                }
+            }
+        });
     }
 
     fn actions(&mut self, ui: &mut egui::Ui) {
         let height = ui.spacing().interact_size.y;
         row(ui, height, Layout::right_to_left(Align::Center), |ui| {
             if ui.add_enabled(self.playing.is_none(), Button::new("Play")).clicked() {
-                match play::start(&self.game()) {
-                    Ok(game) => (self.playing, self.message) = (Some(game), Ok("Starting Kingdom Hearts II...".into())),
+                match play::start(&self.folder(), self.game) {
+                    Ok(game) => (self.playing, self.message) = (Some(game), Ok(format!("Starting {}...", self.game.title))),
                     Err(e) => self.message = Err(e),
                 }
             }
             ui.toggle_value(&mut self.settings, "Settings");
             if ui.add_enabled(!self.mods.is_empty(), Button::new("Update all")).clicked() {
-                let folder = self.folder();
+                let folder = self.mods_folder();
                 self.message = Ok("Looking for updates...".into());
                 self.start(ui.ctx(), move || mods::update_all(&folder));
             }
@@ -301,9 +336,9 @@ impl Manager {
             let field = ui.add(field(height, &mut self.repo, "Add a mod: author/repository on GitHub"));
             self.keyboard(&field);
             if install || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
-                let (folder, repo) = (self.folder(), std::mem::take(&mut self.repo));
+                let (folder, game, repo) = (self.mods_folder(), self.game, std::mem::take(&mut self.repo));
                 self.message = Ok(format!("Installing {repo}..."));
-                self.start(ui.ctx(), move || mods::install(&folder, &repo));
+                self.start(ui.ctx(), move || mods::install(&folder, game, &repo));
             }
         });
     }
@@ -316,7 +351,7 @@ impl Manager {
                 if ui.add_enabled(self.picking.is_none(), Button::new("Browse...")).clicked() {
                     self.pick_folder(ui.ctx());
                 }
-                let field = ui.add(field(height, &mut self.game, "")).labelled_by(label.id);
+                let field = ui.add(field(height, &mut self.folders[release(self.game)], "")).labelled_by(label.id);
                 self.keyboard(&field);
                 if field.changed() {
                     self.icons = Icons::new();
@@ -334,14 +369,13 @@ impl Manager {
         ui.horizontal_wrapped(|ui| {
             if ui.button("Open mods folder").clicked() {
                 let open = if cfg!(windows) { "explorer" } else { "xdg-open" };
-                let opened = fs::create_dir_all(self.folder()).and_then(|()| Command::new(open).arg(self.folder()).spawn());
+                let opened = fs::create_dir_all(self.mods_folder()).and_then(|()| Command::new(open).arg(self.mods_folder()).spawn());
                 if let Err(e) = opened {
                     self.message = Err(format!("{open}: {e}"));
                 }
             }
             if ui.button("Refresh").clicked() {
-                self.icons = Icons::new();
-                self.done(Ok(String::new()));
+                self.reload();
             }
         });
     }
@@ -380,7 +414,7 @@ impl Manager {
     /// The winning mod is on top, the way OpenKH shows them.
     fn list(&mut self, ui: &mut egui::Ui) {
         let Some(selected) = self.current() else {
-            ui.label("No mods yet. Install one above, or put its folder in the mods folder.");
+            ui.label(format!("No mods yet. Install one above, or put its folder in {}", self.mods_folder().display()));
             return;
         };
         ui.weak("When two mods change the same thing, the higher one wins. Changes apply the next time the game starts.");
@@ -465,7 +499,7 @@ impl Manager {
         if let Some((a, b)) = swap {
             self.mods.swap(a, b);
             self.follow = true;
-            let r = mods::save_order(&self.folder(), self.mods.iter().map(|m| &m.name[..]));
+            let r = mods::save_order(&self.mods_folder(), self.mods.iter().map(|m| &m.name[..]));
             self.done(r.map(|()| String::new()));
         }
     }
@@ -589,14 +623,13 @@ impl eframe::App for Manager {
                 Err(e) => (self.playing, self.message) = (None, Err(e.to_string())),
             }
         }
-        match self.picking.as_ref().map(Receiver::try_recv) {
-            Some(Ok(dir)) => {
+        match self.picking.as_ref().map(|(of, rx)| (*of, rx.try_recv())) {
+            Some((of, Ok(dir))) => {
                 self.picking = None;
-                self.game = dir.display().to_string();
-                self.icons = Icons::new();
-                self.done(Ok(String::new()));
+                self.folders[of] = dir.display().to_string();
+                self.reload();
             }
-            Some(Err(TryRecvError::Disconnected)) => self.picking = None,
+            Some((_, Err(TryRecvError::Disconnected))) => self.picking = None,
             _ => (),
         }
         let idle = self.job.is_none();
@@ -619,7 +652,7 @@ impl eframe::App for Manager {
         self.entry = None;
         self.in_list = false;
         // On a small screen there is no room for the settings and the mods.
-        let show = is_game(&self.game()) && !self.settings;
+        let show = self.ready() && !self.settings;
         self.icons.update(ui.ctx(), &self.mods);
         if show && !self.mods.is_empty() {
             let width = ui.available_width() * 0.4;
@@ -639,7 +672,10 @@ impl eframe::App for Manager {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string("game", self.game.clone());
+        storage.set_string("selected", self.game.id.into());
+        for (release, folder) in RELEASES.iter().zip(&self.folders) {
+            storage.set_string(release.key, folder.clone());
+        }
     }
 }
 
@@ -704,10 +740,14 @@ mod tests {
         for i in 10..40 {
             fs::create_dir_all(game.join(format!("mods/m{i}/kh2"))).unwrap();
         }
-        fs::write(game.join("dinput8.dll"), "keyhole.log order.txt").unwrap();
+        fs::create_dir_all(game.join("mods/bbs/other/bbs")).unwrap();
+        for g in &GAMES[..4] {
+            fs::write(game.join(g.exe), "").unwrap();
+        }
+        fs::write(game.join("dinput8.dll"), "keyhole.log Dream Drop Distance").unwrap();
         let (pad, rx) = channel();
         let ctx = egui::Context::default();
-        let mut t = Rig { ctx, app: Manager::new(game.display().to_string(), None, rx), pad, screen };
+        let mut t = Rig { ctx, app: Manager::new(&GAMES[2], [game.display().to_string(), String::new()], None, rx), pad, screen };
         let jpeg = game.join("mods/m39/icon.png");
         image::RgbImage::new(2, 2).save_with_format(jpeg, image::ImageFormat::Jpeg).unwrap();
         fs::write(game.join("mods/m38/icon.png"), "not a picture").unwrap();
@@ -733,6 +773,30 @@ mod tests {
         t.press(Pad::Select);
         assert!(!t.app.mods.last().unwrap().on, "select turns the mod off");
         t.press(Pad::Select);
+
+        // Each game has its own mods, and one that isn't installed asks for its folder.
+        let title = t.focus().unwrap();
+        let mut switch = |to: usize| {
+            (0..3).for_each(|_| t.press(Pad::Move(FocusDirection::Up)));
+            for d in [FocusDirection::Left, FocusDirection::Right] {
+                let steps = if d == FocusDirection::Left { 4 } else { to };
+                (0..steps).for_each(|_| t.press(Pad::Move(d)));
+            }
+            t.press(Pad::Select);
+            (t.app.game.id, t.app.mods.len())
+        };
+        assert_eq!(switch(3), ("bbs", 1));
+        assert_eq!(switch(2), ("kh2", 30));
+        t.press(Pad::Move(FocusDirection::Down));
+        t.press(Pad::Move(FocusDirection::Left));
+        assert_eq!(t.focus(), Some(title), "back in the list");
+        t.app.game = &GAMES[4];
+        t.app.reload();
+        t.frame();
+        assert!(!t.app.ready() && t.app.mods.is_empty());
+        t.app.game = &GAMES[2];
+        t.app.reload();
+        t.frame();
 
         t.app.settings = true;
         t.press(Pad::Back);

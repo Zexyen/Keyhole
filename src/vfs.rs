@@ -1,5 +1,5 @@
 //! The view of the archives the game gets: real bytes, plus modded entries past the end of the .pkg.
-use crate::overlay::Overlay;
+use crate::overlay::{Overlay, list_dir};
 use crate::pkg::{Archives, HED_ENTRY, Hash, belongs_to, write_entry};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,14 +39,15 @@ impl Vfs {
     }
 
     fn load(&self, dt: &Path, game: &str) -> Option<Overlay> {
-        let loaded = Archives::open(dt, game).and_then(|a| Overlay::load(a, &self.mods, game, &*self.log));
+        let mods = list_dir(&self.mods, game);
+        let loaded = Archives::open(dt, game).and_then(|a| Overlay::load(a, &mods, game, &*self.log));
         match loaded {
             Ok(o) => {
                 (self.log)(&format!("{game}: {} original files, {} overridden", o.archives.len(), o.slots.len()));
                 Some(o)
             }
             Err(e) => {
-                (self.log)(&format!("no mods loaded from {}: {e}", self.mods.display()));
+                (self.log)(&format!("no mods loaded from {}: {e}", mods.display()));
                 None
             }
         }

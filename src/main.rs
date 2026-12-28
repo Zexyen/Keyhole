@@ -1,4 +1,4 @@
-use dinput8::overlay::Overlay;
+use dinput8::overlay::{Overlay, list_dir};
 use dinput8::pkg::{Archives, hash, read_entry};
 use std::error::Error;
 use std::io::Cursor;
@@ -6,8 +6,8 @@ use std::path::Path;
 use std::{env, fs};
 
 const USAGE: &str = "usage:
-  keyhole get <game folder> <kh2|kh1|bbs|recom> <out folder> <path>...   copy single originals out, to edit
-  keyhole check <game folder> <kh2|kh1|bbs|recom> [mods folder]          build every override, report problems";
+  keyhole get <game folder> <kh2|kh1|bbs|recom|kh3d> <out folder> <path>...   copy single originals out, to edit
+  keyhole check <game folder> <kh2|kh1|bbs|recom|kh3d> [mods folder]          build every override, report problems";
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         ["check", root, game, ref rest @ ..] if rest.len() < 2 => {
             let root = Path::new(root);
-            let mods = rest.first().map_or(root.join("mods"), |m| m.into());
+            let mods = rest.first().map_or(list_dir(&root.join("mods"), game), |m| m.into());
             let archives = Archives::open(&root.join("Image/dt"), game)?;
             let log = |m: &str| println!("{m}");
             let overlay = Overlay::load(archives, &mods, game, &log)?;

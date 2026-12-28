@@ -1,5 +1,6 @@
-//! Turns loose files in mods/<mod>/<game>/ and OpenKH recipes into archive entries, built in memory when the game asks.
+//! Turns loose files in a mod's <game> folder and OpenKH recipes into archive entries, built in memory when the game asks.
 use crate::bar;
+use crate::games::GAMES;
 use crate::pkg::{Archives, Asset, Hash, Original, bad, hash, i32_at, read_entry, write_entry};
 use crate::plugins::is_plugin;
 use crate::recipe::{self, Change};
@@ -45,6 +46,11 @@ pub(crate) fn walk(dir: &Path, rel: &str, found: &mut Vec<(String, PathBuf)>) ->
     Ok(())
 }
 
+/// Where a game's mods are. KH2's are in the mods folder itself, because it was the only one with a list at first.
+pub fn list_dir(mods: &Path, game: &str) -> PathBuf {
+    if game == "kh2" { mods.into() } else { mods.join(game) }
+}
+
 /// One mod name per line, in the order they apply. Written by the mod manager.
 pub const ORDER: &str = "order.txt";
 
@@ -63,11 +69,12 @@ pub fn mod_name(dir: &Path) -> String {
 }
 
 /// Every mod, on or off, in the order they apply, so later ones win. Mods missing from the order file
-/// come last, alphabetically. Names starting with `.` are not mods.
+/// come last, alphabetically. Names starting with `.` are not mods, and neither are the other games' lists.
 pub fn all_mods(mods: &Path) -> io::Result<Vec<PathBuf>> {
+    let is_list = |p: &Path| GAMES.iter().any(|g| g.id != "kh2" && folder(p).eq_ignore_ascii_case(g.id));
     let mut dirs: Vec<PathBuf> = fs::read_dir(mods)?
         .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| !folder(p).starts_with('.') && p.is_dir())
+        .filter(|p| !folder(p).starts_with('.') && !is_list(p) && p.is_dir())
         .collect();
     let order = match fs::read(mods.join(ORDER)) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
@@ -85,6 +92,12 @@ pub fn mod_dirs(mods: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(all_mods(mods)?.into_iter().filter(|p| enabled(p)).collect())
 }
 
+/// The folder with a mod's loose files for a game. OpenKH builds Re:CoM's as `Recom`.
+pub fn game_dir(dir: &Path, game: &str) -> Option<PathBuf> {
+    let mut inside = fs::read_dir(dir).ok()?.filter_map(|e| Some(e.ok()?.path()));
+    inside.find(|p| folder(p).eq_ignore_ascii_case(game) && p.is_dir())
+}
+
 /// Every (game path, change) in a mod, or `None` if the folder is not a mod for this game.
 pub(crate) fn files(dir: &Path, game: &str, log: &dyn Fn(&str)) -> io::Result<Option<Vec<(String, Change)>>> {
     let recipe = dir.join("mod.yml");
@@ -94,11 +107,9 @@ pub(crate) fn files(dir: &Path, game: &str, log: &dyn Fn(&str)) -> io::Result<Op
             vec![]
         })));
     }
-    if !dir.join(game).is_dir() {
-        return Ok(None);
-    }
+    let Some(loose) = game_dir(dir, game) else { return Ok(None) };
     let mut files = Vec::new();
-    walk(&dir.join(game), "", &mut files)?;
+    walk(&loose, "", &mut files)?;
     Ok(Some(files.into_iter().map(|(rel, p)| (rel, Change::File(p))).collect()))
 }
 
@@ -163,6 +174,9 @@ impl Overlay {
             slots.push(Slot { path, hash, is_new, changes, hd });
         }
         log(&format!("{new} files are not in the archives, so only new content can load them"));
+        if game == "kh1" && archives.sizes.is_empty() {
+            log("textures of another size may look wrong: this version of the game is not supported");
+        }
         Ok(Self { archives, slots })
     }
 
@@ -217,13 +231,22 @@ impl Overlay {
             (None, None) => return Err(bad("nothing to load")),
         };
         let originals = orig.as_ref().map_or(&[][..], |o| &o.assets);
-        let assets = attach(slot, self.hd(slot, originals, copied, log)?, orig.as_ref(), &data, log);
+        let hd = self.hd(slot, originals, copied, log)?;
+        let assets = match self.by_name() {
+            true => self.attach_by_name(slot, hd, originals, log),
+            false => attach(slot, hd, orig.as_ref(), &data, log),
+        };
         write_entry(&Original { data, assets, date: orig.map_or(0, |o| o.date) })
     }
 
-    /// The HD assets mods put on `slot`, by lowercase name without extension. Their targets are not final.
+    /// These games go by the full name of an HD asset. The others go by its place in the file.
+    fn by_name(&self) -> bool {
+        ["kh1", "recom", "kh3d"].contains(&&self.archives.game[..])
+    }
+
+    /// The HD assets mods put on `slot`, by lowercase name, without extension if that doesn't matter. Their targets are not final.
     fn hd(&self, slot: &Slot, originals: &[Asset], copied: bool, log: &dyn Fn(&str)) -> io::Result<BTreeMap<String, Asset>> {
-        let key = |name: &str| stem(name).to_lowercase();
+        let key = |name: &str| if self.by_name() { name.to_lowercase() } else { stem(name).to_lowercase() };
         let file = |path: &str| path.rsplit('/').next().unwrap().to_string();
         let mut out = BTreeMap::new();
         for (name, source) in slot.hd.iter().rev() {
@@ -235,7 +258,7 @@ impl Overlay {
             };
             let mut name = name.clone();
             // A file copied from another brings that one's names, such as `US_mu0command_2dd0.png`.
-            if copied && !name.starts_with("se/") && !originals.iter().any(|o| key(&o.name) == key(&name)) {
+            if copied && !self.by_name() && !name.starts_with("se/") && !originals.iter().any(|o| key(&o.name) == key(&name)) {
                 name = numbered(&name);
             }
             if out.contains_key(&key(&name)) {
@@ -265,6 +288,47 @@ impl Overlay {
         Ok(out)
     }
 
+    /// Does what Panacea does for these games: a mod's asset replaces the one with its name or is added, and
+    /// the game's others stay, because nothing in the file says where they belong.
+    fn attach_by_name(&self, slot: &Slot, mut hd: BTreeMap<String, Asset>, originals: &[Asset], log: &dyn Fn(&str)) -> Vec<Asset> {
+        const PLACE: i32 = 0xff_ffff;
+        let kh1 = self.archives.game == "kh1";
+        let replace = |a: &Asset| match hd.remove(&a.name.to_lowercase()) {
+            // The game's own number is right as long as the size is the same, even where two would fit.
+            Some(p) if kh1 && a.target != -1 && dds_size(&p) != dds_size(a) => {
+                let target = self.size_number(&p).map_or(a.target, |n| a.target & PLACE | n);
+                Asset { target, ..p }
+            }
+            Some(p) => Asset { target: a.target, ..p },
+            None => a.clone(),
+        };
+        let mut out: Vec<Asset> = originals.iter().map(replace).collect();
+        for (name, p) in hd {
+            let target = if !kh1 {
+                originals.last().map_or(-1, |a| a.target)
+            } else if let Some(at) = kh1_place(&name) {
+                // Only images have a place, so models such as `-11030.cvbl` go by name alone.
+                if name.ends_with(".dds") || name.ends_with(".png") { at & PLACE | self.size_number(&p).unwrap_or(0) } else { -1 }
+            } else {
+                log(&format!("{}: HD asset {name} matches nothing in the file, ignored", slot.path));
+                continue;
+            };
+            if kh1 && target != -1 {
+                out.retain(|a| a.target == -1 || a.target & PLACE != target & PLACE);
+            }
+            out.push(Asset { target, ..p });
+        }
+        out
+    }
+
+    /// KH1 keeps a number for the PS2 texture's size in a target's top byte, and scales the HD one by it.
+    /// Tries the scales in Panacea's order, because most of the game's textures are 4 times as large.
+    fn size_number(&self, a: &Asset) -> Option<i32> {
+        let [h, w] = dds_size(a)?;
+        let number = |scale: &i32| self.archives.sizes.iter().position(|[y, x]| y * scale == h && x * scale == w);
+        Some((([4, 2, 8, 1].iter().find_map(number)? as u32) << 24) as i32)
+    }
+
     /// Unpacked size of a file the game's index does not list.
     pub fn new_size(&self, slot: &Slot) -> io::Result<i32> {
         match slot.changes.last() {
@@ -272,6 +336,17 @@ impl Overlay {
             _ => i32_at(&self.build(slot, &|_| ())?, 0).ok_or_else(|| bad("empty file")),
         }
     }
+}
+
+/// Height and width.
+fn dds_size(a: &Asset) -> Option<[i32; 2]> {
+    let d = a.unpack().ok().filter(|d| d.starts_with(b"DDS "))?;
+    Some([i32_at(&d, 12)?, i32_at(&d, 16)?])
+}
+
+/// KH1 names an image after its place in the file, so `-16ecb0.dds` is at 0x16ecb0.
+fn kh1_place(name: &str) -> Option<i32> {
+    i32::from_str_radix(stem(name).strip_prefix('-')?, 16).ok()
 }
 
 fn stem(name: &str) -> &str {
@@ -387,6 +462,33 @@ mod tests {
         let mut a = ["-0.dds", "-1.dds", "US_x1.png", "US_x7.png", "FR_x7.png"].map(asset);
         renumber(&mut a, 2);
         assert_eq!(a.map(|a| a.name), ["-0.dds", "-1.dds", "US_x2.png", "US_x7.png", "FR_x7.png"]);
+    }
+
+    #[test]
+    fn some_games_find_hd_assets_by_name() {
+        let dds = |h: i32, w: i32| [&b"DDS     "[..], &[0; 4], &h.to_le_bytes(), &w.to_le_bytes()].concat();
+        let asset = |name: &str, target, stored: Vec<u8>| Asset { name: name.into(), target, size: stored.len(), packed: false, stored };
+        let slot = Slot { path: "x".into(), hash: hash("x"), is_new: false, changes: vec![], hd: vec![] };
+        let attached = |game: &str, originals: &[Asset], mods: &[Asset]| {
+            let mut archives = Archives::open(&std::env::temp_dir(), game).unwrap();
+            archives.sizes = vec![[128, 128], [128, 256], [256, 256], [256, 512]];
+            let hd = mods.iter().map(|a| (a.name.to_lowercase(), a.clone())).collect();
+            let out = Overlay { archives, slots: vec![] }.attach_by_name(&slot, hd, originals, &|_| ());
+            out.into_iter().map(|a| (a.name, a.target, a.stored.len())).collect::<Vec<_>>()
+        };
+        let row = |name: &str, target: i32, len: usize| (name.to_string(), target, len);
+
+        let game = [asset("a_tm2.dds", 7, vec![0; 2]), asset("B.ABCL", 9, vec![0; 2])];
+        let got = attached("recom", &game, &[asset("A_TM2.dds", 0, vec![0; 3]), asset("b.abcb", 0, vec![0; 3])]);
+        assert_eq!(got, [row("A_TM2.dds", 7, 3), row("B.ABCL", 9, 2), row("b.abcb", 9, 3)]);
+
+        // Twice the PS2 size, although four times a smaller one would fit too.
+        let game = [asset("-1c3.dds", 0x20001c3, dds(512, 512)), asset("-1c4.dds", 0x1c4, dds(512, 512)), asset("-0.cvbl", -1, vec![0; 2])];
+        let same = attached("kh1", &game, &[asset("-1c3.dds", 0, dds(512, 512))]);
+        assert_eq!(same[0], row("-1c3.dds", 0x20001c3, 20), "same size, same number");
+        let new = [asset("-1c3.dds", 0, dds(512, 1024)), asset("-1C4.png", 0, vec![0; 3]), asset("-9.cvbl", 0, vec![0; 3]), asset("odd.dds", 0, vec![])];
+        let want = [row("-1c3.dds", 0x10001c3, 20), row("-0.cvbl", -1, 2), row("-1C4.png", 0x1c4, 3), row("-9.cvbl", -1, 3)];
+        assert_eq!(attached("kh1", &game, &new), want);
     }
 
     #[test]
