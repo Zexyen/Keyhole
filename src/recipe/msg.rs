@@ -43,27 +43,71 @@ const ICONS: &[(usize, &str)] = &[
          dynamic-right-analog-left dynamic-right-analog-right"),
 ];
 
-fn encode(text: &str) -> Res<Vec<u8>> {
+/// Glyphs of the menu font, then the event font, 8 lines each: single bytes from 0x20, then what follows the
+/// bytes 0x19 to 0x1f. `_` marks symbols with no character.
+const JAPANESE: &str = include_str!("japanese.txt");
+
+/// What a name in braces, such as `{III}`, stands for. These are single symbols in the font.
+const WESTERN_NAMED: &str = "-:54 ':57 –:67 I:74 II:75 III:76 IV:77 V:78 VI:79 VII:7a VIII:7b IX:7c X:7d XIII:7e XI:84 \
+    XII:85 ♪:8e \":ed";
+const MENU_NAMED: &str = "-:54 ':57 ‟:58 „:59 –:67 全:6c 合:6d 成:6e 半:6f III:84 VII:85 VIII:86 X:87 (R):88 o:89 n:8a \
+    r:8b XIII:19b2 I:1b54 II:1b55 IV:1b56 V:1b57 VI:1b58 IX:1b59";
+const EVENT_NAMED: &str = "-:54 ':57 ‟:58 „:59 –:67 全:6c 合:6d 成:6e 半:6f III:1d1a VII:1d1b VIII:1d1c X:1d1d \
+    XIII:1e50 VI:1eb6 IX:1eb7";
+
+/// The Turkish font is the Western one with these letters redrawn.
+const TURKISH: [(char, char); 6] = [('ş', 'à'), ('ğ', 'á'), ('Ş', 'À'), ('Ğ', 'Á'), ('İ', 'Ï'), ('ı', '¡')];
+
+fn glyph(c: char, language: &str) -> Option<Vec<u8>> {
+    let find = |page: &str| page.chars().position(|f| f == c && f != '_' && f != '\0');
+    let first = match language {
+        "jp" => 0,
+        "je" => 8,
+        _ => {
+            let c = if language == "tr" { TURKISH.iter().find(|t| t.0 == c).map_or(c, |t| t.1) } else { c };
+            return match c {
+                '\t' => Some(vec![0x73]),
+                'æ' => Some(vec![0xb5]),
+                _ => FONT.chars().position(|f| f == c && c != '\0').map(|i| vec![0x20 + i as u8]),
+            };
+        }
+    };
+    let mut pages = JAPANESE.lines().skip(first).take(8).enumerate();
+    pages.find_map(|(i, p)| Some(if i == 0 { vec![0x20 + find(p)? as u8] } else { vec![0x18 + i as u8, find(p)? as u8] }))
+}
+
+fn named(name: &str, language: &str) -> Option<Vec<u8>> {
+    let names = match language {
+        "jp" => MENU_NAMED,
+        "je" => EVENT_NAMED,
+        _ => WESTERN_NAMED,
+    };
+    let code = names.split_whitespace().filter_map(|n| n.rsplit_once(':')).find(|n| n.0 == name)?.1;
+    let code = u16::from_str_radix(code, 16).ok()?.to_be_bytes();
+    Some(code.into_iter().skip_while(|b| *b == 0).collect())
+}
+
+fn encode(text: &str, language: &str) -> Res<Vec<u8>> {
     let mut out = Vec::new();
     let mut rest = text;
     while let Some(c) = rest.chars().next() {
-        if rest.starts_with("{:") {
+        if c == '{' {
             let end = rest.find('}').ok_or("a { is never closed")?;
-            command(&rest[2..end], &mut out)?;
+            let name = &rest[1..end];
+            match name.strip_prefix(':') {
+                Some(text) => command(text, &mut out)?,
+                None => out.extend(named(name, language).ok_or_else(|| format!("the font has no {{{name}}}"))?),
+            }
             rest = &rest[end + 1..];
             continue;
         }
         rest = &rest[c.len_utf8()..];
-        out.push(match c {
-            ' ' => 1,
-            '\n' => 2,
-            '\r' => continue,
-            'æ' => 0xb5,
-            _ => match FONT.chars().position(|f| f == c && c != '\0') {
-                Some(i) => 0x20 + i as u8,
-                None => return Err(format!("the Western font has no {c:?}")),
-            },
-        });
+        match c {
+            ' ' => out.push(1),
+            '\n' => out.push(2),
+            '\r' => (),
+            _ => out.extend(glyph(c, language).ok_or_else(|| format!("the font has no {c:?}"))?),
+        }
     }
     out.push(0);
     Ok(out)
@@ -97,6 +141,15 @@ fn command(text: &str, out: &mut Vec<u8>) -> Res<()> {
         }
         ("scale", [n]) => push(0x0a, vec![n.parse().map_err(|_| bad())?], 1),
         ("width", [n]) => push(0x0b, vec![n.parse().map_err(|_| bad())?], 1),
+        ("theme", _) => push(4, bytes()?, 1),
+        ("linespacing", _) => push(0x0c, bytes()?, 1),
+        ("position", _) => {
+            // Written as `x,y`, and the space is optional.
+            let axes: Vec<i16> = args.concat().split(',').map_while(|n| n.parse().ok()).collect();
+            push(0x11, axes.iter().flat_map(|n| n.to_le_bytes()).collect(), 4)
+        }
+        ("delayandfade", _) => push(0x17, bytes()?, 2),
+        ("t2" | "t3" | "t4" | "t5" | "t6" | "t7" | "t8", _) => push(0x17 + name.as_bytes()[1] - b'0', bytes()?, 1),
         ("delay", _) => push(0x14, bytes()?, 2),
         ("chardelay", _) => push(0x15, bytes()?, 2),
         ("unk", _) => {
@@ -112,6 +165,8 @@ fn command(text: &str, out: &mut Vec<u8>) -> Res<()> {
 }
 
 pub fn patch(data: &[u8], yaml: &Yaml, language: &str, log: &dyn Fn(&str)) -> Res<Vec<u8>> {
+    // A recipe can also add a text table that wasn't there.
+    let data = if data.is_empty() { &[1, 0, 0, 0, 0, 0, 0, 0] } else { data };
     let count = i32_at(data, 4).ok_or("not a text table")? as usize;
     let table = data.get(8..8 + count * 8).ok_or("damaged text table")?;
     let mut lines: BTreeMap<u32, usize> = BTreeMap::new();
@@ -124,7 +179,7 @@ pub fn patch(data: &[u8], yaml: &Yaml, language: &str, log: &dyn Fn(&str)) -> Re
     for node in yaml.as_vec().ok_or("expected a list of lines")? {
         let id = number(&node["id"]).ok_or("a line has no id")? as u32;
         let Some(line) = scalar(&node[language]) else { continue };
-        match encode(&line) {
+        match encode(&line, language) {
             Ok(b) => {
                 lines.insert(id, 8 + count * 8 + text.len());
                 text.extend(b);
@@ -153,15 +208,28 @@ mod tests {
     #[test]
     fn encodes_like_the_game_font() {
         // Byte values read from the game's own text.
-        assert_eq!(encode("Az0! ?").unwrap(), [0x2e, 0xb3, 0x90, 0x48, 1, 0x49, 0]);
-        assert_eq!(encode("-'¡ñÚ♥").unwrap(), [0x66, 0xee, 0xe5, 0xc3, 0xe2, 0xfe, 0]);
-        assert_eq!(encode("{:color #FF000080}a\n").unwrap(), [7, 0xff, 0, 0, 0x80, 0x9a, 2, 0]);
-        assert!(encode("ひ").is_err() && encode("{:color #é}").is_err() && encode("{:").is_err());
+        let en = |t: &str| encode(t, "en");
+        assert_eq!(en("Az0! ?").unwrap(), [0x2e, 0xb3, 0x90, 0x48, 1, 0x49, 0]);
+        assert_eq!(en("-'¡ñÚ♥").unwrap(), [0x66, 0xee, 0xe5, 0xc3, 0xe2, 0xfe, 0]);
+        assert_eq!(en("{:color #FF000080}a\n").unwrap(), [7, 0xff, 0, 0, 0x80, 0x9a, 2, 0]);
+        assert_eq!(en("{:position -2, 300}{:t3 0F}{XIII}").unwrap(), [0x11, 0xfe, 0xff, 0x2c, 1, 0x1a, 0x0f, 0x7e, 0]);
+        assert!(en("ひ").is_err() && en("{:color #é}").is_err() && en("{:").is_err() && en("{XX}").is_err());
+        assert!(en("{:position 1}").is_err());
+    }
+
+    #[test]
+    fn other_languages_use_their_own_fonts() {
+        // The same text is in different places in the two Japanese fonts.
+        assert_eq!(encode("ひ端{IX}", "jp").unwrap(), [0xaa, 0x19, 0x31, 0x1b, 0x59, 0]);
+        assert_eq!(encode("ひ誠{IX}", "je").unwrap(), [0xaa, 0x1a, 1, 0x1e, 0xb7, 0]);
+        assert!(encode("_", "jp").is_err() && encode("à", "jp").is_err());
+        assert_eq!(encode("aış", "tr").unwrap(), [0x9a, 0xe5, 0xb7, 0]);
+        assert!(encode("ş", "en").is_err());
     }
 
     #[test]
     fn icons_have_openkhs_codes() {
-        let code = |name: &str| encode(&format!("{{:icon {name}}}")).map(|b| b[1]);
+        let code = |name: &str| encode(&format!("{{:icon {name}}}"), "en").map(|b| b[1]);
         // The names the randomizer's seed hash picks from.
         let hash = "item-consumable item-tent item-key ability-unequip weapon-keyblade weapon-staff weapon-shield armor \
             magic material exclamation-mark question-mark accessory party ai-mode-frequent ai-mode-moderate ai-mode-rare \

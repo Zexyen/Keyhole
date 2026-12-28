@@ -95,13 +95,21 @@ recipe asks for are read from the `.pkg` when the game loads the file.
 - Order: OpenKH's list puts the winning mod first, here the last name wins. The mod manager
   shows the winner on top. Without it, number the folders from the bottom of that list to the top
   (`01 ...`, `02 ...`).
-- Methods: `copy`, `binarc`, `listpatch`, `kh2msg`, `areadatascript`, `areadataspawn`, `spawnpoint`,
-  `bdscript`, `imgd`, `imgz`.
-- Lists: `trsr`, `item`, `fmlv`, `lvup`, `bons`, `plrp`, `enmp`, `przt`, `cmd`, `objentry`,
-  `localset`, `libretto`. Also `sklt`, `atkp`, `magc`, `limt` and `btlv`, written from the
-  documentation and not yet tried with a real mod.
-- Not supported: other lists, `synthpatch`, images that are not 256-colour PNGs, Japanese text, and
-  games other than KH2. These are skipped and named in `keyhole.log`.
+- Methods: `copy`, `binarc`, `listpatch`, `synthpatch`, `kh2msg`, `areadatascript`, `areadataspawn`,
+  `spawnpoint`, `bdscript`, `imgd`, `imgz` and `fac`, with `bar`, `imd` and `imz` as other names. Also `bbsarc`
+  for Birth by Sleep and `kh1ardresource` for KH1.
+- `listpatch` has every list OpenKH has:
+  - Tried with real mods: `trsr`, `item`, `fmlv`, `lvup`, `bons`, `plrp`, `enmp`, `przt`, `cmd`, `objentry`,
+    `localset`, `libretto`.
+  - Compared with what OpenKH builds, but not tried in the game: `arif`, `atkp`, `btlv`, `fmab`, `jigsaw`, `limt`,
+    `lvpm`, `magc`, `memt`, `place`, `prty`, `shop`, `sklt`, `slct`, `soundinfo`, `sstm`, `vtbl`, `went`. The same
+    goes for `synthpatch` (`recipe`, `condition`, `level`), `fac`, swizzled, 16 colour and truecolour images,
+    Japanese and Turkish text, `bbsarc` and `kh1ardresource`.
+- `prty` finds characters by their number in this release. OpenKH counts differently after `SoraLM`, so for Donald
+  and everyone after him the two change different entries. `DonaldLM` has no entry and is skipped.
+- PNGs need sides that are a power of two, up to 1024. Swizzled ones need a width that divides by 128, and a height
+  that divides by 64, or by 128 with 16 colours.
+- Anything that can't be applied is skipped and named in `keyhole.log`.
 - Files this release of the game does not have, such as `msg/jp`, are skipped and counted there.
 - Optional parts of a mod collection are left out, there is nowhere to turn them on.
 - Lua scripts need `LuaBackend.dll` and `LuaBackend.toml` in the game folder. The manager installs them.

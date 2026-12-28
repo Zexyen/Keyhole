@@ -118,8 +118,8 @@ haven't been measured.
 
 OpenKH does a lot that Keyhole doesn't:
 
-- Kingdom Hearts games other than KH2, and the PS2 versions.
-- Every `mod.yml` method and list. Keyhole skips the ones it doesn't know. The README [lists what works](../README.md#openkh-mods).
+- The PS2 versions. Keyhole knows the recipes for KH1 and Birth by Sleep, but it's only been used with KH2.
+- Its `mod.yml` recipes are what mods are made and tested with. Keyhole has all of the methods and lists, but some have never been tried in the game. The README [says which](../README.md#openkh-mods).
 - Optional parts of mod collections, and presets for your mod list.
 - Custom music in formats the game can't play itself.
 - Tools for making mods. Keyhole can only copy single originals out with `keyhole get`.
