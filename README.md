@@ -121,3 +121,9 @@ On Linux the manager needs the libudev headers.
 
 To release, raise the version in both `Cargo.toml` files and attach the AppImage to a GitHub release tagged `v<version>`.
 The updater compares that tag with its own version.
+
+## License
+
+Keyhole's own code is under the [MIT License](LICENSE). Parts are adapted from
+[OpenKH](https://github.com/OpenKH/OpenKh), which is under the [Apache License 2.0](licenses/OpenKH.txt).
+[NOTICE](NOTICE) lists them. The AppImage has the licenses of the libraries built into it in its `licenses` folder.

@@ -21,6 +21,7 @@ pub fn bad(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
 }
 
+/// `MasterKey` in OpenKH's `EgsEncryption.cs`.
 static SBOX: [u8; 256] = include!("sbox.in");
 
 /// The game expands a 16-byte header into an AES-128 key schedule, but its rounds only do AddRoundKey,
