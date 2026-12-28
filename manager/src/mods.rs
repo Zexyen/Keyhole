@@ -1,6 +1,8 @@
 //! Everything the manager does to the game folder.
 use dinput8::overlay::{ORDER, all_mods, enabled, mod_name};
-use dinput8::recipe;
+use dinput8::{plugins, recipe};
+use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::{fs, io};
@@ -114,17 +116,17 @@ fn git(dir: &Path, args: &[&str]) -> Res<String> {
     let mut c = Command::new("git");
     // Git asks for a login when a repository does not exist, and nobody would see the question.
     c.arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ASKPASS", "").env("GCM_INTERACTIVE", "never").env("LC_ALL", "C");
+    Ok(String::from_utf8_lossy(&run(c, "Git is not installed, get it from https://git-scm.com")?).into_owned())
+}
+
+fn run(mut c: Command, missing: &str) -> Res<Vec<u8>> {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
     let out = c.output().map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => "Git is not installed, get it from https://git-scm.com".into(),
-        _ => format!("git: {e}"),
+        io::ErrorKind::NotFound => missing.into(),
+        _ => format!("{}: {e}", c.get_program().display()),
     })?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().into())
-    }
+    if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().into()) }
 }
 
 pub fn install(mods: &Path, input: &str) -> Res<String> {
@@ -187,12 +189,76 @@ fn dll_outdated(game: &Path, ours: Option<&[u8]>) -> Res<bool> {
     }
 }
 
+// Downloaded instead of shipped, because its license is the GPL. Update both together.
+const LUA_URL: &str = "https://github.com/Sirius902/LuaBackend/releases/download/v1.9.1-hook/DBGHELP.zip";
+const LUA_SHA256: &str = "61889ff6f7af080d9f65db8c5ded8e3521311999aaa23e2b62d9cf172d818fd0";
+
+fn needs_lua(game: &Path) -> Res<bool> {
+    let missing = ["LuaBackend.dll", "LuaBackend.toml"].iter().any(|f| !game.join(f).is_file());
+    let mods = game.join("mods");
+    Ok(missing && mods.is_dir() && at(&mods, plugins::has_scripts(&mods))?)
+}
+
+/// One file of the release, whose zip has no surprises because its hash is known.
+fn unzip(zip: &[u8], name: &str) -> Res<Vec<u8>> {
+    let mut at = 0;
+    while let Some(h) = zip.get(at..at + 30).filter(|h| h.starts_with(b"PK\x03\x04")) {
+        let int = |o: usize, n: usize| h[o..o + n].iter().rev().fold(0, |v, b| v << 8 | *b as usize);
+        let (names, size) = (at + 30, int(18, 4));
+        let data = names + int(26, 2) + int(28, 2);
+        if zip[names..].starts_with(name.as_bytes()) {
+            let mut out = Vec::new();
+            let read = flate2::read::DeflateDecoder::new(&zip[data..data + size]).read_to_end(&mut out);
+            return read.map(|_| out).map_err(|e| format!("{name}: {e}"));
+        }
+        at = data + size;
+    }
+    Err(format!("{name} is not in the download"))
+}
+
+fn install_lua(game: &Path) -> Res<()> {
+    let (dll, toml) = (game.join("LuaBackend.dll"), game.join("LuaBackend.toml"));
+    // LuaBackend's own instructions put it here. Two copies would run every script twice.
+    let own = game.join("DBGHELP.dll");
+    if !dll.exists() && read(&own)?.is_some_and(|d| has(&d, "LuaBackend.toml")) {
+        at(&own, fs::rename(&own, &dll))?;
+    }
+    if dll.exists() && toml.exists() {
+        return Ok(());
+    }
+    let mut c = Command::new("curl");
+    c.args(["-fsSL", "--proto", "=https", "--connect-timeout", "20", "--max-time", "300", LUA_URL]);
+    let zip = run(c, "curl is not installed, it is needed to download LuaBackend").map_err(|e| format!("LuaBackend was not downloaded: {e}"))?;
+    if format!("{:x}", Sha256::digest(&zip)) != LUA_SHA256 {
+        return Err("LuaBackend was not installed: the download is not the expected file".into());
+    }
+    if !toml.exists() {
+        let mut config = String::from_utf8_lossy(&unzip(&zip, "LuaBackend.toml")?).into_owned();
+        // The file is made for Epic. Steam's version of the game keeps its documents somewhere else.
+        if game.join("steam_api64.dll").exists() {
+            config = config.replace("game_docs = \"KINGDOM", "game_docs = \"My Games/KINGDOM");
+        }
+        replace(&toml, config.as_bytes())?;
+    }
+    if !dll.exists() {
+        replace(&dll, &unzip(&zip, "DBGHELP.dll")?)?;
+    }
+    Ok(())
+}
+
+/// Set up, but the game has never started with Keyhole, which writes the log. On Linux that takes a launch option.
+pub fn never_ran(game: &Path) -> bool {
+    game.join("dinput8.dll").exists() && !game.join("keyhole.log").exists()
+}
+
 /// What stops mods from loading, if anything.
 pub fn problem(game: &Path, ours: Option<&[u8]>) -> Res<Option<&'static str>> {
     Ok(if dll_outdated(game, ours)? {
         Some("Keyhole is missing from the game folder or out of date")
     } else if active_panacea(game)? {
         Some("Panacea (version.dll) is active and would replace the same files")
+    } else if needs_lua(game)? {
+        Some("Some of your mods have Lua scripts, which need LuaBackend. Set up downloads it from GitHub")
     } else {
         None
     })
@@ -213,7 +279,9 @@ pub fn set_up(game: &Path, ours: Option<&[u8]>) -> Res<()> {
     if outdated {
         replace(&game.join("dinput8.dll"), ours.unwrap())?;
     }
-    at(game, fs::create_dir_all(game.join("mods")))
+    at(game, fs::create_dir_all(game.join("mods")))?;
+    // Last, so being offline does not keep the other mods from working.
+    if needs_lua(game)? { install_lua(game) } else { Ok(()) }
 }
 
 #[cfg(test)]
@@ -335,5 +403,29 @@ mod tests {
         assert_eq!(problem(&t.0, ours), Ok(None));
         assert_eq!(problem(&t.0, None), Ok(None));
         assert!(t.0.join("version.dll.off").is_file() && !t.0.join("version.dll").exists());
+        assert!(never_ran(&t.0));
+
+        // LuaBackend is only asked for by mods with scripts, and one that is already there is used.
+        t.put("mods/a/kh2/scripts/a.lua", "");
+        assert!(problem(&t.0, ours).unwrap().unwrap().contains("LuaBackend"));
+        t.put("LuaBackend.toml", "mine");
+        t.put("DBGHELP.dll", "reads LuaBackend.toml");
+        set_up(&t.0, ours).unwrap();
+        assert_eq!(problem(&t.0, ours), Ok(None));
+        assert!(t.0.join("LuaBackend.dll").is_file() && !t.0.join("DBGHELP.dll").exists());
+        assert_eq!(fs::read(t.0.join("LuaBackend.toml")).unwrap(), b"mine");
+    }
+
+    /// Needs the internet.
+    #[test]
+    #[ignore]
+    fn downloads_lua_backend() {
+        let t = Tmp::new("lua");
+        t.put("steam_api64.dll", "");
+        install_lua(&t.0).unwrap();
+        let toml = fs::read_to_string(t.0.join("LuaBackend.toml")).unwrap();
+        assert_eq!(toml.lines().filter(|l| l.starts_with("game_docs = \"My Games/KINGDOM")).count(), 5);
+        assert!(plugins::add_scripts(&toml, "kh2", Path::new("Z:/x")).is_some());
+        assert_eq!(fs::read(t.0.join("LuaBackend.dll")).unwrap().len(), 935424);
     }
 }
