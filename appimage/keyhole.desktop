@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Keyhole
+Comment=Mod manager for Kingdom Hearts II
+Exec=keyhole-manager
+Icon=keyhole
+Categories=Game;
