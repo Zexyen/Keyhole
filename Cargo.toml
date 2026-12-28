@@ -1,0 +1,22 @@
+[package]
+name = "keyhole"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "dinput8"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "keyhole"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+md-5 = "0.10"
+png = "0.18.1"
+yaml-rust2 = "0.13.2"
+
+[profile.release]
+strip = true
+lto = true

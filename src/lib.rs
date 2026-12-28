@@ -1,0 +1,10 @@
+//! Built for Windows this is a dinput8.dll proxy. It redirects the four CRT calls the game reads
+//! its archives with, found by name in the import table, so it depends on no game version.
+pub mod bar;
+pub mod overlay;
+pub mod pkg;
+pub mod recipe;
+pub mod vfs;
+
+#[cfg(windows)]
+mod hook;
