@@ -1,3 +1,5 @@
+<img src="appimage/keyhole.svg" width="96" alt="Keyhole icon: a keyhole with one slice swapped">
+
 # Keyhole
 
 Proof of concept: mod Kingdom Hearts II (PC) without extracting it.
