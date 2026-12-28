@@ -7,7 +7,7 @@ Proof of concept: mod the Kingdom Hearts games on PC without extracting them.
 | Game | Name in mods | State |
 |---|---|---|
 | Kingdom Hearts II | `kh2` | Used in the game |
-| Kingdom Hearts | `kh1` | Real mods build without errors, not tried in the game |
+| Kingdom Hearts | `kh1` | Tried in the game with a few texture and model mods |
 | Re:Chain of Memories | `recom` | Real mods build without errors, not tried in the game |
 | Birth by Sleep | `bbs` | Real mods build without errors, not tried in the game |
 | Dream Drop Distance (HD 2.8) | `kh3d` | Untested, written from OpenKH's source |
