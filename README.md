@@ -18,6 +18,8 @@ mod folder. Everything else comes from the untouched archives.
 - HD textures are re-attached when a mod moves the data they point at.
 - A mod file is re-read each time the game loads it, so edits show up on the next load.
 
+[How Keyhole works](docs/how-it-works.md) has the details and a comparison with OpenKH.
+
 ## Plugins and Lua scripts
 
 The DLL also does Panacea's other job, so `version.dll` is not needed for these. It is a rewrite based on
