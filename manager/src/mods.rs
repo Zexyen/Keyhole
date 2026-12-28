@@ -6,7 +6,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-type Res<T> = Result<T, String>;
+pub type Res<T> = Result<T, String>;
 
 pub struct Mod {
     pub dir: PathBuf,
@@ -18,7 +18,7 @@ pub struct Mod {
     pub about: String,
 }
 
-fn at<T>(path: &Path, r: io::Result<T>) -> Res<T> {
+pub fn at<T>(path: &Path, r: io::Result<T>) -> Res<T> {
     r.map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -40,22 +40,30 @@ pub fn is_game(dir: &Path) -> bool {
     dir.join("Image/dt").is_dir()
 }
 
-/// Looks through the Steam libraries, so nobody has to browse for the folder with a controller.
-pub fn find_game() -> Option<PathBuf> {
-    let home = std::env::home_dir()?;
+/// Every Steam on this computer, with its libraries.
+pub fn steam() -> impl Iterator<Item = (PathBuf, Vec<PathBuf>)> {
+    let home = std::env::home_dir().unwrap_or_default();
     let steam = [
         home.join(".local/share/Steam"),
         home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
         "C:/Program Files (x86)/Steam".into(),
     ];
-    let lists = steam.iter().filter_map(|s| fs::read_to_string(s.join("steamapps/libraryfolders.vdf")).ok());
-    lists.flat_map(|l| libraries(&l)).map(|l| l.join("steamapps/common/KINGDOM HEARTS -HD 1.5+2.5 ReMIX-")).find(|g| is_game(g))
+    steam.into_iter().filter_map(|s| {
+        let list = fs::read_to_string(s.join("steamapps/libraryfolders.vdf")).ok()?;
+        Some((s, values(&list, "path").map(PathBuf::from).collect()))
+    })
 }
 
-/// Lines look like `"path"  "D:\\Games"`.
-fn libraries(vdf: &str) -> Vec<PathBuf> {
-    let path = |l: &str| Some(l.trim().strip_prefix("\"path\"")?.trim().trim_matches('"').replace("\\\\", "\\").into());
-    vdf.lines().filter_map(path).collect()
+/// Looks through the Steam libraries, so nobody has to browse for the folder with a controller.
+pub fn find_game() -> Option<PathBuf> {
+    let libraries = steam().flat_map(|(_, l)| l);
+    libraries.map(|l| l.join("steamapps/common/KINGDOM HEARTS -HD 1.5+2.5 ReMIX-")).find(|g| is_game(g))
+}
+
+/// Lines in Steam's files look like `"path"  "D:\\Games"`.
+pub fn values(vdf: &str, key: &str) -> impl Iterator<Item = String> {
+    let value = move |l: &str| Some(l.trim().strip_prefix(&format!("\"{key}\""))?.trim().trim_matches('"').replace("\\\\", "\\"));
+    vdf.lines().filter_map(value)
 }
 
 fn is_mod(dir: &Path) -> bool {
@@ -250,6 +258,15 @@ fn unzip(zip: &[u8], name: &str) -> Res<Vec<u8>> {
     Err(format!("{name} is not in the download"))
 }
 
+pub fn http() -> ureq::Agent {
+    ureq::Agent::config_builder().https_only(true).timeout_global(Some(std::time::Duration::from_secs(300))).build().into()
+}
+
+pub fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
+    // More than ureq's 10 MB, which the AppImage is over.
+    http().get(url).call()?.body_mut().with_config().limit(100 << 20).read_to_vec()
+}
+
 fn install_lua(game: &Path) -> Res<()> {
     let (dll, toml) = (game.join("LuaBackend.dll"), game.join("LuaBackend.toml"));
     // LuaBackend's own instructions put it here. Two copies would run every script twice.
@@ -260,9 +277,7 @@ fn install_lua(game: &Path) -> Res<()> {
     if dll.exists() && toml.exists() {
         return Ok(());
     }
-    let config = ureq::Agent::config_builder().https_only(true).timeout_global(Some(std::time::Duration::from_secs(300)));
-    let get = || ureq::Agent::from(config.build()).get(LUA_URL).call()?.body_mut().read_to_vec();
-    let zip = get().map_err(|e| format!("LuaBackend was not downloaded: {e}"))?;
+    let zip = download(LUA_URL).map_err(|e| format!("LuaBackend was not downloaded: {e}"))?;
     if format!("{:x}", Sha256::digest(&zip)) != LUA_SHA256 {
         return Err("LuaBackend was not installed: the download is not the expected file".into());
     }
@@ -280,7 +295,7 @@ fn install_lua(game: &Path) -> Res<()> {
     Ok(())
 }
 
-/// Set up, but the game has never started with Keyhole, which writes the log. On Linux that takes a launch option.
+/// Set up, but the game has never started with Keyhole, which writes the log. From Steam on Linux that takes a launch option.
 pub fn never_ran(game: &Path) -> bool {
     game.join("dinput8.dll").exists() && !game.join("keyhole.log").exists()
 }
@@ -383,7 +398,7 @@ mod tests {
     #[test]
     fn steam_libraries() {
         let vdf = "\"0\"\n{\n\t\"path\"\t\t\"/mnt/My Games\"\n\t\"label\"\t\"\"\n\t\"path\"\t\t\"D:\\\\Steam\"\n}";
-        assert_eq!(libraries(vdf), [PathBuf::from("/mnt/My Games"), PathBuf::from("D:\\Steam")]);
+        assert_eq!(values(vdf, "path").collect::<Vec<_>>(), ["/mnt/My Games", "D:\\Steam"]);
     }
 
     #[test]

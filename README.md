@@ -46,7 +46,16 @@ your Steam libraries. If it isn't there, choose the game folder.
 - The top of the list wins, like in OpenKH. The order is saved in `mods/order.txt`, last line wins.
 - Turning a mod off puts a `_` in front of its folder name.
 
-On Linux, the manager shows the launch option to paste in Steam until the game has started with it.
+"Play" starts Kingdom Hearts II with your mods, without the collection's launcher. On Linux it uses the Proton
+version and prefix the game last used in Steam, so start it from Steam once before. Steam has to be running, and it only
+works with the Steam version of the game. Steam Cloud does not sync saves around "Play", only when you start the
+game from Steam.
+
+To also have mods when you start the game from Steam on Linux, paste the launch option the manager shows.
+
+The AppImage looks for a new version when it starts. "Update Keyhole" downloads it, replaces the AppImage and
+restarts. If "Set up" shows up after that, select it to update the DLL in the game folder too. Other builds don't
+update themselves.
 
 On screens up to 800 lines, like the Steam Deck's, it uses larger controls for touch. Larger screens get a
 denser list with the icons in it.
@@ -107,3 +116,6 @@ On Linux the manager needs the libudev headers.
     cargo test --workspace
     appimage/build.sh    # target/Keyhole-x86_64.AppImage, needs Docker and appimagetool
     KEYHOLE_GAME=<game folder> KEYHOLE_NAMES=<file with one path per line> cargo test --release -- --ignored
+
+To release, raise the version in both `Cargo.toml` files and attach the AppImage to a GitHub release tagged `v<version>`.
+The updater compares that tag with its own version.
