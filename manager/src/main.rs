@@ -22,7 +22,13 @@ const SMALL: f32 = 800.0;
 const ICON: f32 = 40.0;
 
 fn main() -> eframe::Result {
-    let window = egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]).with_min_inner_size([800.0, 480.0]);
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../appimage/keyhole.png")).expect("the icon is a PNG");
+    let window = egui::ViewportBuilder::default()
+        // Wayland takes the icon from the .desktop file with this name.
+        .with_app_id("keyhole")
+        .with_icon(icon)
+        .with_inner_size([1100.0, 700.0])
+        .with_min_inner_size([800.0, 480.0]);
     let options = eframe::NativeOptions { viewport: window, ..Default::default() };
     eframe::run_native("Keyhole", options, Box::new(|cc| Ok(Box::new(Manager::open(cc)))))
 }
