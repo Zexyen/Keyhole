@@ -72,6 +72,12 @@ fn is(node: &Yaml, key: &str, value: &str) -> bool {
     node[key].as_str().is_some_and(|v| v.eq_ignore_ascii_case(value))
 }
 
+/// Title, author and description, for showing to people.
+pub fn about(file: &Path) -> Res<[Option<String>; 3]> {
+    let root = load(file)?;
+    Ok(["title", "originalAuthor", "description"].map(|k| scalar(&root[k])))
+}
+
 /// Every (game path, change) in a mod.yml, in order.
 pub fn read(file: &Path, game: &str, log: &dyn Fn(&str)) -> Res<Vec<(String, Change)>> {
     let dir = file.parent().unwrap();

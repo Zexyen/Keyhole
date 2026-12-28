@@ -16,7 +16,18 @@ mod folder. Everything else comes from the untouched archives.
 - HD textures are re-attached when a mod moves the data they point at.
 - A mod file is re-read each time the game loads it, so edits show up on the next load.
 
-## Install
+## Mod manager
+
+Put `keyhole-manager` and `dinput8.dll` in the same folder, run the manager and choose the game folder.
+
+- "Set up" copies the DLL into the game folder and renames Panacea's `version.dll` to `version.dll.off`.
+- Mods install from GitHub as `author/repository`. This and "Update all" need Git on the computer.
+- The top of the list wins, like in OpenKH. The order is saved in `mods/order.txt`, last line wins.
+- Turning a mod off puts a `_` in front of its folder name.
+
+On Linux, set the launch option from step 3 below in Steam.
+
+## Install by hand
 
 1. Copy `target/x86_64-pc-windows-gnu/release/dinput8.dll` next to the game's exe.
 2. Rename `version.dll` (Panacea) so it isn't loaded. Both would try to replace the same files.
@@ -30,7 +41,7 @@ What was loaded, merged or ignored is written to `keyhole.log` in the game folde
     mods/<mod name>/kh2/obj/P_EX100.mdlx
     mods/<mod name>/kh2/remastered/obj/P_EX100.mdlx/-0.dds
 
-Mods apply in alphabetical order and later names win. Start a folder name with `_` to turn it off.
+Mods apply in the order of `mods/order.txt`, then the rest alphabetically, and later ones win. Start a folder name with `_` to turn it off.
 A folder built by OpenKH's mod manager has this layout, so it can be linked in as one mod.
 
 ### OpenKH mods
@@ -40,8 +51,9 @@ A folder built by OpenKH's mod manager has this layout, so it can be linked in a
 Mods with a `mod.yml` work as they are, with no build step and no extracted game. The originals a
 recipe asks for are read from the `.pkg` when the game loads the file.
 
-- Order: OpenKH's list puts the winning mod first, here the last name wins. Number the folders from
-  the bottom of that list to the top (`01 ...`, `02 ...`).
+- Order: OpenKH's list puts the winning mod first, here the last name wins. The mod manager
+  shows the winner on top. Without it, number the folders from the bottom of that list to the top
+  (`01 ...`, `02 ...`).
 - Methods: `copy`, `binarc`, `listpatch`, `kh2msg`, `areadatascript`, `areadataspawn`, `spawnpoint`,
   `bdscript`, `imgd`, `imgz`.
 - Lists: `trsr`, `item`, `fmlv`, `lvup`, `bons`, `plrp`, `enmp`, `przt`, `cmd`, `objentry`,
@@ -60,7 +72,7 @@ recipe asks for are read from the `.pkg` when the game loads the file.
 
 ## Build and test
 
-    cargo build --release
-    cargo build --release --target x86_64-pc-windows-gnu
-    cargo test
+    cargo build --release --workspace
+    cargo build --release --workspace --target x86_64-pc-windows-gnu
+    cargo test --workspace
     KEYHOLE_GAME=<game folder> KEYHOLE_NAMES=<file with one path per line> cargo test --release -- --ignored

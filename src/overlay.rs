@@ -37,15 +37,44 @@ fn walk(dir: &Path, rel: &str, found: &mut Vec<(String, PathBuf)>) -> io::Result
     Ok(())
 }
 
-/// Mods apply in alphabetical order, so later names win. A leading `_` or `.` disables one.
-pub fn mod_dirs(mods: &Path) -> io::Result<Vec<PathBuf>> {
+/// One mod name per line, in the order they apply. Written by the mod manager.
+pub const ORDER: &str = "order.txt";
+
+fn folder(dir: &Path) -> String {
+    dir.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+/// A leading `_` turns a mod off.
+pub fn enabled(dir: &Path) -> bool {
+    !folder(dir).starts_with('_')
+}
+
+/// The folder name a mod has while it is on.
+pub fn mod_name(dir: &Path) -> String {
+    folder(dir).trim_start_matches('_').into()
+}
+
+/// Every mod, on or off, in the order they apply, so later ones win. Mods missing from the order file
+/// come last, alphabetically. Names starting with `.` are not mods.
+pub fn all_mods(mods: &Path) -> io::Result<Vec<PathBuf>> {
     let mut dirs: Vec<PathBuf> = fs::read_dir(mods)?
         .filter_map(|e| Some(e.ok()?.path()))
-        .filter(|p| !p.file_name().unwrap().to_string_lossy().starts_with(['_', '.']))
-        .filter(|p| p.is_dir())
+        .filter(|p| !folder(p).starts_with('.') && p.is_dir())
         .collect();
-    dirs.sort_by_key(|p| p.to_string_lossy().to_lowercase());
+    let order = match fs::read(mods.join(ORDER)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => vec![],
+        order => order?,
+    };
+    let order = String::from_utf8_lossy(&order);
+    dirs.sort_by_cached_key(|p| {
+        let name = mod_name(p);
+        (order.lines().position(|l| l == name).unwrap_or(usize::MAX), name.to_lowercase())
+    });
     Ok(dirs)
+}
+
+pub fn mod_dirs(mods: &Path) -> io::Result<Vec<PathBuf>> {
+    Ok(all_mods(mods)?.into_iter().filter(|p| enabled(p)).collect())
 }
 
 impl Overlay {

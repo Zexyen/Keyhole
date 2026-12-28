@@ -1,0 +1,10 @@
+[package]
+name = "keyhole-manager"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+keyhole = { path = ".." }
+eframe = { version = "0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "glow", "persistence", "system_fonts", "wayland", "x11"] }
+rfd = "0.18"

@@ -1,3 +1,6 @@
+[workspace]
+members = ["manager"]
+
 [package]
 name = "keyhole"
 version = "0.1.0"
