@@ -117,3 +117,37 @@ fn game_sees_merged_mods_new_files_and_live_edits() {
     assert_eq!(vfs.read(4, &mut [0; 4], |_| 4), 4);
     std::fs::remove_dir_all(&mods).unwrap();
 }
+
+/// Each game's per-frame method must be found in the exe as Windows loads it.
+#[test]
+#[ignore]
+fn every_game_has_a_frame_slot() {
+    let int = |d: &[u8], o: usize| dinput8::pkg::i32_at(d, o).unwrap() as u32 as usize;
+    let mut games = 0;
+    for exe in std::fs::read_dir(root()).unwrap().map(|e| e.unwrap().path()) {
+        if dinput8::plugins::game(&exe).is_none() {
+            continue;
+        }
+        let file = std::fs::read(&exe).unwrap();
+        let pe = int(&file, 0x3c);
+        let mut image = vec![0; int(&file, pe + 80)];
+        image[..0x400].copy_from_slice(&file[..0x400]);
+        let sections = (0..int(&file, pe + 4) >> 16).map(|i| pe + 24 + (int(&file, pe + 20) & 0xffff) + i * 40);
+        let mut code = 0..0;
+        for s in sections {
+            let (at, from) = (int(&file, s + 12), int(&file, s + 20));
+            let len = int(&file, s + 8).min(int(&file, s + 16));
+            image[at..at + len].copy_from_slice(&file[from..from + len]);
+            if file[s..].starts_with(b".text") {
+                code = at..at + len;
+            }
+        }
+        let base = u64::from_le_bytes(file[pe + 48..pe + 56].try_into().unwrap());
+        let slot = dinput8::plugins::frame_slot(&image, base).unwrap();
+        let method = u64::from_le_bytes(image[slot..slot + 8].try_into().unwrap()) - base;
+        println!("{}: {slot:#x} -> {method:#x}", exe.display());
+        assert!(code.contains(&(method as usize)));
+        games += 1;
+    }
+    assert!(games > 0);
+}

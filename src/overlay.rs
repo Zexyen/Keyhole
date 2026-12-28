@@ -1,6 +1,7 @@
 //! Turns loose files in mods/<mod>/<game>/ and OpenKH recipes into archive entries, built in memory when the game asks.
 use crate::bar;
-use crate::pkg::{Archives, Asset, Hash, Original, bad, hash, i32_at, write_entry};
+use crate::pkg::{Archives, Asset, Hash, Original, bad, hash, i32_at, read_entry, write_entry};
+use crate::plugins::is_plugin;
 use crate::recipe::{self, Change};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +24,7 @@ pub struct Overlay {
     pub slots: Vec<Slot>,
 }
 
-fn walk(dir: &Path, rel: &str, found: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+pub(crate) fn walk(dir: &Path, rel: &str, found: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
     for e in fs::read_dir(dir)? {
         let p = e?.path();
         let name = p.file_name().unwrap().to_string_lossy().into_owned();
@@ -77,28 +78,41 @@ pub fn mod_dirs(mods: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(all_mods(mods)?.into_iter().filter(|p| enabled(p)).collect())
 }
 
+/// Every (game path, change) in a mod, or `None` if the folder is not a mod for this game.
+pub(crate) fn files(dir: &Path, game: &str, log: &dyn Fn(&str)) -> io::Result<Option<Vec<(String, Change)>>> {
+    let recipe = dir.join("mod.yml");
+    if recipe.is_file() {
+        return Ok(Some(recipe::read(&recipe, game, log).unwrap_or_else(|e| {
+            log(&format!("mod {} skipped: {e}", dir.display()));
+            vec![]
+        })));
+    }
+    if !dir.join(game).is_dir() {
+        return Ok(None);
+    }
+    let mut files = Vec::new();
+    walk(&dir.join(game), "", &mut files)?;
+    Ok(Some(files.into_iter().map(|(rel, p)| (rel, Change::File(p))).collect()))
+}
+
 impl Overlay {
     pub fn load(archives: Archives, mods: &Path, game: &str, log: &dyn Fn(&str)) -> io::Result<Self> {
         let mut by_path: BTreeMap<String, (Vec<Change>, Vec<(String, PathBuf)>)> = BTreeMap::new();
         let mut assets = Vec::new();
         for dir in mod_dirs(mods)? {
-            let recipe = dir.join("mod.yml");
-            let mut found = Vec::new();
-            if recipe.is_file() {
-                match recipe::read(&recipe, game, log) {
-                    Ok(f) => found = f,
-                    Err(e) => log(&format!("mod {} skipped: {e}", dir.display())),
-                }
-            } else if dir.join(game).is_dir() {
-                let mut files = Vec::new();
-                walk(&dir.join(game), "", &mut files)?;
-                found.extend(files.into_iter().map(|(rel, p)| (rel, Change::File(p))));
-            } else {
+            let Some(found) = files(&dir, game, log)? else {
                 log(&format!("mod {} skipped: it has no mod.yml and no {game} folder", dir.display()));
                 continue;
-            }
-            let (all, mut absent, mut scripts) = (found.len(), 0, 0);
+            };
+            let (all, mut absent) = (found.len(), 0);
             for (rel, change) in found {
+                if is_plugin(&rel) {
+                    continue;
+                }
+                if let (Some(r), Change::File(p)) = (rel.strip_prefix("raw/"), &change) {
+                    by_path.entry(r.into()).or_default().0.push(Change::Raw(p.clone()));
+                    continue;
+                }
                 match (rel.strip_prefix("remastered/"), &change) {
                     (Some(r), Change::File(p)) => assets.push((r.to_string(), p.clone())),
                     // Files copied from the game bring their own HD assets along.
@@ -106,16 +120,12 @@ impl Overlay {
                     // Recipes name every language, but each release only has some of them.
                     (_, Change::Recipe(_)) if !archives.has(&hash(&rel)) && !by_path.contains_key(&rel) => absent += 1,
                     (_, Change::Internal(from)) if !archives.has(&hash(from)) => absent += 1,
-                    _ if rel.starts_with("scripts/") => scripts += 1,
                     _ => by_path.entry(rel).or_default().0.push(change),
                 }
             }
             log(&format!("mod {}: {all} files", dir.display()));
             if absent > 0 {
                 log(&format!("  {absent} of them edit files this release of the game does not have"));
-            }
-            if scripts > 0 {
-                log(&format!("  {scripts} Lua scripts are not loaded by Keyhole, point LuaBackend at them"));
             }
         }
         for (rel, p) in assets {
@@ -165,6 +175,10 @@ impl Overlay {
                         },
                         _ => next,
                     }
+                }
+                Change::Raw(f) => {
+                    let raw = read_entry(&mut fs::File::open(f)?, 0)?;
+                    orig.insert(raw).data.clone()
                 }
                 Change::Internal(from) => {
                     orig = self.archives.read(&hash(from))?;
