@@ -40,9 +40,9 @@ your Steam libraries. If it isn't there, choose the game folder.
 
 - "Set up" copies the DLL into the game folder and renames Panacea's `version.dll` to `version.dll.off`.
 - If a mod that is on has Lua scripts, "Set up" also downloads
-  [LuaBackend](https://github.com/Sirius902/LuaBackend) and configures it. This needs `curl`, which Windows
-  and most Linux systems have. An existing `LuaBackend.toml` is kept.
-- Mods install from GitHub as `author/repository`. This and "Update all" need Git on the computer.
+  [LuaBackend](https://github.com/Sirius902/LuaBackend) and configures it. An existing
+  `LuaBackend.toml` is kept.
+- Mods install from GitHub as `author/repository`. Git is built in.
 - The top of the list wins, like in OpenKH. The order is saved in `mods/order.txt`, last line wins.
 - Turning a mod off puts a `_` in front of its folder name.
 
