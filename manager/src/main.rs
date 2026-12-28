@@ -2,14 +2,17 @@
 mod icons;
 mod mods;
 mod pad;
+mod play;
+mod update;
 
 use eframe::egui::{self, Align, Button, Color32, FocusDirection, Id, Key, Layout, Response, RichText, ScrollArea, Stroke, TextEdit, vec2};
 use icons::Icons;
 use mods::{Mod, is_game};
 use pad::Pad;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::time::Duration;
 use std::{fs, thread};
 
 const LAUNCH: &str = r#"WINEDLLOVERRIDES="dinput8=n,b" %command%"#;
@@ -66,6 +69,16 @@ fn launch_option(ui: &mut egui::Ui) {
     });
 }
 
+fn background<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T + Send + 'static) -> Receiver<T> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    rx
+}
+
 struct Manager {
     game: String,
     /// The DLL shipped next to the manager.
@@ -76,6 +89,11 @@ struct Manager {
     message: Result<String, String>,
     /// A download that is running.
     job: Option<Receiver<Result<String, String>>>,
+    /// The game, while it runs after "Play".
+    playing: Option<Child>,
+    /// The version of Keyhole that is newer than this one.
+    update: Option<String>,
+    newer: Option<Receiver<Option<String>>>,
     /// The folder dialog that is open. It sends nothing when cancelled.
     picking: Option<Receiver<PathBuf>>,
     /// The mod waiting for a yes or no, and the button that asked.
@@ -112,6 +130,9 @@ impl Manager {
             repo: String::new(),
             message: Ok(String::new()),
             job: None,
+            playing: None,
+            update: None,
+            newer: None,
             picking: None,
             removing: None,
             refocus: None,
@@ -136,7 +157,11 @@ impl Manager {
         let saved = || cc.storage.and_then(|s| s.get_string("game")).filter(|g| !g.is_empty());
         let found = || mods::find_game().map(|g| g.display().to_string());
         let game = if is_game(&here) { here.display().to_string() } else { saved().or_else(found).unwrap_or_default() };
-        Self::new(game, fs::read(here.join("dinput8.dll")).ok(), pad::listen(cc.egui_ctx.clone()))
+        let mut m = Self::new(game, fs::read(here.join("dinput8.dll")).ok(), pad::listen(cc.egui_ctx.clone()));
+        if update::appimage().is_some() {
+            m.newer = Some(background(&cc.egui_ctx, update::newer));
+        }
+        m
     }
 
     fn game(&self) -> PathBuf {
@@ -165,13 +190,7 @@ impl Manager {
     }
 
     fn start(&mut self, ctx: &egui::Context, work: impl FnOnce() -> Result<String, String> + Send + 'static) {
-        let (tx, rx) = channel();
-        let ctx = ctx.clone();
-        thread::spawn(move || {
-            let _ = tx.send(work());
-            ctx.request_repaint();
-        });
-        self.job = Some(rx);
+        self.job = Some(background(ctx, work));
     }
 
     /// Runs beside the window, which would look frozen while it waits for the dialog.
@@ -207,6 +226,22 @@ impl Manager {
         if ready {
             self.actions(ui);
         }
+        if let (Some(version), Some(app)) = (self.update.clone(), update::appimage()) {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Update Keyhole").clicked() {
+                    self.message = Ok(format!("Downloading Keyhole v{version}..."));
+                    let ctx = ui.ctx().clone();
+                    self.start(ui.ctx(), move || {
+                        update::install(&app, &version)?;
+                        Command::new(&app).spawn().map_err(|e| format!("Updated, close Keyhole and open it again: {e}"))?;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        Ok("Restarting...".into())
+                    });
+                } else {
+                    ui.label(format!("Keyhole v{version} is out. It restarts after the update."));
+                }
+            });
+        }
         if self.settings || !ready {
             self.settings(ui, ready);
         }
@@ -231,9 +266,9 @@ impl Manager {
             }
         }
         if self.needs_launch_option() {
-            ui.label("Mods only load with this launch option. In Steam, right-click the game, choose Properties, and paste it under Launch Options:");
+            ui.label("Play loads your mods. To also have them when you start the game from Steam, right-click it there, choose Properties, and paste this under Launch Options:");
             launch_option(ui);
-            ui.weak("This goes away once the game has started with it.");
+            ui.weak("This moves to Settings once the game has started with Keyhole.");
         }
     }
 
@@ -244,6 +279,12 @@ impl Manager {
     fn actions(&mut self, ui: &mut egui::Ui) {
         let height = ui.spacing().interact_size.y;
         row(ui, height, Layout::right_to_left(Align::Center), |ui| {
+            if ui.add_enabled(self.playing.is_none(), Button::new("Play")).clicked() {
+                match play::start(&self.game()) {
+                    Ok(game) => (self.playing, self.message) = (Some(game), Ok("Starting Kingdom Hearts II...".into())),
+                    Err(e) => self.message = Err(e),
+                }
+            }
             ui.toggle_value(&mut self.settings, "Settings");
             if ui.add_enabled(!self.mods.is_empty(), Button::new("Update all")).clicked() {
                 let folder = self.folder();
@@ -529,6 +570,17 @@ impl eframe::App for Manager {
                 self.job = None;
                 self.icons = Icons::new();
                 self.done(r);
+            }
+        }
+        if let Some(found) = self.newer.as_ref().and_then(|n| n.try_recv().ok()) {
+            (self.update, self.newer) = (found, None);
+        }
+        if let Some(game) = &mut self.playing {
+            match game.try_wait() {
+                // Nothing else wakes the window when the game closes.
+                Ok(None) => ui.ctx().request_repaint_after(Duration::from_secs(1)),
+                Ok(Some(status)) => (self.playing, self.message) = (None, Ok(format!("The game closed ({status})"))),
+                Err(e) => (self.playing, self.message) = (None, Err(e.to_string())),
             }
         }
         match self.picking.as_ref().map(Receiver::try_recv) {
