@@ -4,7 +4,6 @@ use dinput8::{plugins, recipe};
 use sha2::{Digest, Sha256};
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::{fs, io};
 
 type Res<T> = Result<T, String>;
@@ -112,21 +111,56 @@ fn repo(input: &str) -> Option<(&str, &str)> {
     (ok(author) && ok(name)).then_some((author, name))
 }
 
-fn git(dir: &Path, args: &[&str]) -> Res<String> {
-    let mut c = Command::new("git");
-    // Git asks for a login when a repository does not exist, and nobody would see the question.
-    c.arg("-C").arg(dir).args(args).env("GIT_TERMINAL_PROMPT", "0").env("GIT_ASKPASS", "").env("GCM_INTERACTIVE", "never").env("LC_ALL", "C");
-    Ok(String::from_utf8_lossy(&run(c, "Git is not installed, get it from https://git-scm.com")?).into_owned())
+fn git<T>(r: Result<T, git2::Error>) -> Res<T> {
+    r.map_err(|e| match e.code() {
+        // GitHub asks for a login when a repository does not exist.
+        git2::ErrorCode::Auth => "this repository does not exist or is private".into(),
+        _ => e.message().into(),
+    })
 }
 
-fn run(mut c: Command, missing: &str) -> Res<Vec<u8>> {
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
-    let out = c.output().map_err(|e| match e.kind() {
-        io::ErrorKind::NotFound => missing.into(),
-        _ => format!("{}: {e}", c.get_program().display()),
-    })?;
-    if out.status.success() { Ok(out.stdout) } else { Err(String::from_utf8_lossy(&out.stderr).trim().into()) }
+fn fetch_options(depth: i32) -> git2::FetchOptions<'static> {
+    let mut proxy = git2::ProxyOptions::new();
+    proxy.auto();
+    let mut o = git2::FetchOptions::new();
+    o.proxy_options(proxy).depth(depth);
+    o
+}
+
+fn clone(url: &str, to: &Path) -> Result<(), git2::Error> {
+    // Folders on this computer can't be cloned without their history.
+    let depth = if url.starts_with("https:") { 1 } else { 0 };
+    update_submodules(&git2::build::RepoBuilder::new().fetch_options(fetch_options(depth)).clone(url, to)?)
+}
+
+fn update_submodules(repo: &git2::Repository) -> Result<(), git2::Error> {
+    for mut s in repo.submodules()? {
+        // With their history, because a mod can use a commit that is not the newest.
+        s.update(true, Some(git2::SubmoduleUpdateOptions::new().fetch(fetch_options(0))))?;
+        update_submodules(&s.open()?)?;
+    }
+    Ok(())
+}
+
+/// Whether there was anything new. Local edits that clash with it are an error and stay as they are.
+fn pull(dir: &Path) -> Result<bool, git2::Error> {
+    let repo = git2::Repository::open(dir)?;
+    let mut head = repo.head()?;
+    let name = head.name()?.to_string();
+    let remote = repo.branch_upstream_remote(&name)?;
+    repo.find_remote(remote.as_str()?)?.fetch(&[] as &[&str], Some(&mut fetch_options(0)), None)?;
+    let new = repo.find_reference(repo.branch_upstream_name(&name)?.as_str()?)?.peel_to_commit()?;
+    let (analysis, _) = repo.merge_analysis(&[&repo.find_annotated_commit(new.id())?])?;
+    if analysis.is_up_to_date() {
+        return Ok(false);
+    }
+    if !analysis.is_fast_forward() {
+        return Err(git2::Error::from_str("its history no longer matches the one on GitHub, remove it and install it again"));
+    }
+    repo.checkout_tree(new.as_object(), Some(git2::build::CheckoutBuilder::new().safe()))?;
+    head.set_target(new.id(), "pull")?;
+    update_submodules(&repo)?;
+    Ok(true)
 }
 
 pub fn install(mods: &Path, input: &str) -> Res<String> {
@@ -145,7 +179,7 @@ fn install_from(mods: &Path, url: &str, name: &str) -> Res<String> {
     if tmp.exists() {
         at(&tmp, fs::remove_dir_all(&tmp))?;
     }
-    git(mods, &["clone", "--depth=1", "--recurse-submodules", "--shallow-submodules", "--", url, ".installing"])?;
+    git(clone(url, &tmp))?;
     if !is_mod(&tmp) {
         at(&tmp, fs::remove_dir_all(&tmp))?;
         return Err(format!("{url} is not a mod: it has no mod.yml and no game folder"));
@@ -160,9 +194,9 @@ fn install_from(mods: &Path, url: &str, name: &str) -> Res<String> {
 pub fn update_all(mods: &Path) -> Res<String> {
     let (mut updated, mut failed) = (vec![], vec![]);
     for dir in at(mods, all_mods(mods))?.iter().filter(|d| d.join(".git").exists()) {
-        match git(dir, &["pull", "--ff-only", "--recurse-submodules"]) {
-            Ok(out) if out.contains("Already up to date") => (),
-            Ok(_) => updated.push(mod_name(dir)),
+        match git(pull(dir)) {
+            Ok(false) => (),
+            Ok(true) => updated.push(mod_name(dir)),
             Err(e) => failed.push(format!("{}: {e}", mod_name(dir))),
         }
     }
@@ -226,9 +260,9 @@ fn install_lua(game: &Path) -> Res<()> {
     if dll.exists() && toml.exists() {
         return Ok(());
     }
-    let mut c = Command::new("curl");
-    c.args(["-fsSL", "--proto", "=https", "--connect-timeout", "20", "--max-time", "300", LUA_URL]);
-    let zip = run(c, "curl is not installed, it is needed to download LuaBackend").map_err(|e| format!("LuaBackend was not downloaded: {e}"))?;
+    let config = ureq::Agent::config_builder().https_only(true).timeout_global(Some(std::time::Duration::from_secs(300)));
+    let get = || ureq::Agent::from(config.build()).get(LUA_URL).call()?.body_mut().read_to_vec();
+    let zip = get().map_err(|e| format!("LuaBackend was not downloaded: {e}"))?;
     if format!("{:x}", Sha256::digest(&zip)) != LUA_SHA256 {
         return Err("LuaBackend was not installed: the download is not the expected file".into());
     }
@@ -287,6 +321,7 @@ pub fn set_up(game: &Path, ours: Option<&[u8]>) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     struct Tmp(PathBuf);
     impl Tmp {
@@ -364,18 +399,23 @@ mod tests {
     #[test]
     fn installs_and_updates_from_git() {
         let (t, src) = (Tmp::new("install"), Tmp::new("source"));
-        let commit = || {
-            let run = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&src.0).args(args).status().unwrap().success());
-            run(&["init", "-q"]);
-            run(&["add", "."]);
-            run(&["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]);
+        let part = Tmp::new("part");
+        let run = |dir: &Path, args: &[&str]| assert!(Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success());
+        let commit_in = |dir: &Path| {
+            run(dir, &["init", "-q"]);
+            run(dir, &["add", "."]);
+            run(dir, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-qm", "x"]);
         };
+        let commit = || commit_in(&src.0);
+        part.put("p.txt", "1");
+        commit_in(&part.0);
         let url = format!("file://{}", src.0.display());
         src.put("notes.txt", "");
         commit();
         assert!(install_from(&t.0, &url, "a-mod").is_err());
         assert!(t.names().is_empty() && !t.0.join(".installing").exists());
         src.put("mod.yml", "title: One");
+        run(&src.0, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &part.0.display().to_string(), "part"]);
         commit();
         t.put("z/kh2/x", "");
         install_from(&t.0, &url, "a-mod").unwrap();
@@ -383,9 +423,46 @@ mod tests {
         assert!(install_from(&t.0, &url, "A-Mod").is_err());
         assert_eq!(update_all(&t.0).unwrap(), "No updates");
         src.put("mod.yml", "title: Two");
+        part.put("p.txt", "2");
+        commit_in(&part.0);
+        run(&src.0.join("part"), &["pull", "-q"]);
         commit();
+        t.put("a-mod/mod.yml", "title: Mine");
+        assert!(update_all(&t.0).is_err());
+        assert_eq!(list(&t.0).unwrap()[1].title, "Mine", "local edits are kept");
+        t.put("a-mod/mod.yml", "title: One");
         assert_eq!(update_all(&t.0).unwrap(), "Updated a-mod");
         assert_eq!(list(&t.0).unwrap()[1].title, "Two");
+        assert_eq!(fs::read(t.0.join("a-mod/part/p.txt")).unwrap(), b"2");
+        assert_eq!(update_all(&t.0).unwrap(), "No updates");
+    }
+
+    /// Needs the internet.
+    #[test]
+    #[ignore]
+    fn installs_from_github() {
+        let t = Tmp::new("github");
+        install(&t.0, "shananas/AutoBoosts").unwrap();
+        let repo = git2::Repository::open(t.0.join("shananas-AutoBoosts")).unwrap();
+        assert!(repo.is_shallow());
+        assert_eq!(update_all(&t.0).unwrap(), "No updates");
+        // The same mod as someone would have it who installed it long ago.
+        let dir = t.0.join("shananas-AutoBoosts");
+        let newest = repo.head().unwrap().target();
+        let run = |args: &[&str]| assert!(Command::new("git").arg("-C").arg(&dir).args(args).status().unwrap().success());
+        fs::remove_dir_all(&dir).unwrap();
+        fs::create_dir(&dir).unwrap();
+        run(&["init", "-q", "-b", "main"]);
+        run(&["remote", "add", "origin", "https://github.com/shananas/AutoBoosts"]);
+        run(&["config", "branch.main.remote", "origin"]);
+        run(&["config", "branch.main.merge", "refs/heads/main"]);
+        run(&["fetch", "-q", "--depth=1", "origin", "5f9fa7f7f3985ff4e2411809583a9a781a9b49a7"]);
+        run(&["reset", "-q", "--hard", "FETCH_HEAD"]);
+        assert_eq!(update_all(&t.0).unwrap(), "Updated shananas-AutoBoosts");
+        assert_eq!(git2::Repository::open(&dir).unwrap().head().unwrap().target(), newest);
+        run(&["diff", "--quiet", "HEAD"]);
+        let missing = install(&t.0, "shananas/no-such-mod-here").unwrap_err();
+        assert!(missing.contains("does not exist"), "{missing}");
     }
 
     #[test]
