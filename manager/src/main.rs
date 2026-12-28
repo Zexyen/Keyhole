@@ -1,21 +1,57 @@
 #![windows_subsystem = "windows"]
 mod mods;
+mod pad;
 
-use eframe::egui::{self, Align, Button, Layout, RichText, ScrollArea, TextEdit};
-use mods::Mod;
+use eframe::egui::{self, Align, Button, Color32, FocusDirection, Id, Key, Layout, Response, RichText, ScrollArea, Stroke, TextEdit, vec2};
+use mods::{Mod, is_game};
+use pad::Pad;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::{fs, thread};
 
 const LAUNCH: &str = r#"WINEDLLOVERRIDES="dinput8=n,b" %command%"#;
+/// Big enough for a finger on a Steam Deck.
+const TOUCH: f32 = 48.0;
 
 fn main() -> eframe::Result {
-    eframe::run_native("Keyhole", Default::default(), Box::new(|cc| Ok(Box::new(Manager::new(cc)))))
+    let window = egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]).with_min_inner_size([800.0, 480.0]);
+    let options = eframe::NativeOptions { viewport: window, ..Default::default() };
+    eframe::run_native("Keyhole", options, Box::new(|cc| Ok(Box::new(Manager::open(cc)))))
 }
 
-fn is_game(dir: &Path) -> bool {
-    dir.join("Image/dt").is_dir()
+fn style(s: &mut egui::Style) {
+    s.text_styles.values_mut().for_each(|f| f.size *= 1.4);
+    s.spacing.interact_size.y = TOUCH;
+    s.spacing.button_padding = vec2(14.0, 6.0);
+    s.spacing.item_spacing = vec2(8.0, 6.0);
+    s.spacing.icon_width = 28.0;
+    s.spacing.icon_width_inner = 18.0;
+    // The focused control has to stand out from across a room.
+    let focus = Stroke::new(3.0, if s.visuals.dark_mode { Color32::from_rgb(90, 170, 255) } else { Color32::from_rgb(0, 90, 200) });
+    s.visuals.widgets.active.bg_stroke = focus;
+    s.visuals.selection.stroke = focus;
+}
+
+/// Mods without a readable icon.png go without. Many are really a JPEG, so the name can't be trusted.
+fn load_icon(ctx: &egui::Context, dir: &Path) -> Option<egui::TextureHandle> {
+    let icon = image::load_from_memory(&fs::read(dir.join("icon.png")).ok()?).ok()?.into_rgba8();
+    let size = [icon.width() as usize, icon.height() as usize];
+    // The graphics card can't hold more, and trying would crash.
+    if size.iter().any(|s| *s > ctx.input(|i| i.max_texture_side)) {
+        return None;
+    }
+    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon);
+    Some(ctx.load_texture("icon", image, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))))
+}
+
+/// A full-width line that is only as tall as its buttons.
+fn row(ui: &mut egui::Ui, layout: Layout, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), TOUCH), layout.with_main_wrap(false), add);
+}
+
+fn field<'a>(text: &'a mut String, hint: &str) -> TextEdit<'a> {
+    TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY).min_size(vec2(0.0, TOUCH)).align(egui::Align2::LEFT_CENTER)
 }
 
 struct Manager {
@@ -30,17 +66,34 @@ struct Manager {
     job: Option<Receiver<Result<String, String>>>,
     /// The folder dialog that is open. It sends nothing when cancelled.
     picking: Option<Receiver<PathBuf>>,
-    /// The mod waiting for a yes or no.
-    removing: Option<usize>,
+    /// The mod waiting for a yes or no, and the button that asked.
+    removing: Option<(usize, Id)>,
+    /// Gets the focus back once the question is gone.
+    refocus: Option<Id>,
+    settings: bool,
+    pad: Receiver<Pad>,
+    /// Name of the mod the details are about.
+    selected: String,
+    /// The icon on show, if it has one, and the name of its mod.
+    icon: Option<(String, Option<egui::TextureHandle>)>,
+    /// Where a controller enters the list, while the list is showing.
+    entry: Option<Id>,
+    /// The focus is on a mod.
+    in_list: bool,
+    /// A controller has been used, so its buttons are worth explaining.
+    pad_used: bool,
+    /// Select was pressed on the controller this frame.
+    pressed: bool,
+    step: Option<FocusDirection>,
+    /// The focused control moved in the list, so scroll after it.
+    follow: bool,
 }
 
 impl Manager {
-    fn new(cc: &eframe::CreationContext) -> Self {
-        let here = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf())).unwrap_or_default();
-        let saved = || cc.storage.and_then(|s| s.get_string("game")).unwrap_or_default();
+    fn new(game: String, dll: Option<Vec<u8>>, pad: Receiver<Pad>) -> Self {
         let mut m = Self {
-            game: if is_game(&here) { here.display().to_string() } else { saved() },
-            dll: fs::read(here.join("dinput8.dll")).ok(),
+            game,
+            dll,
             problem: Ok(None),
             mods: vec![],
             repo: String::new(),
@@ -48,9 +101,29 @@ impl Manager {
             job: None,
             picking: None,
             removing: None,
+            refocus: None,
+            settings: false,
+            pad,
+            pad_used: false,
+            selected: String::new(),
+            icon: None,
+            entry: None,
+            in_list: false,
+            pressed: false,
+            step: None,
+            follow: false,
         };
         m.refresh();
         m
+    }
+
+    fn open(cc: &eframe::CreationContext) -> Self {
+        cc.egui_ctx.all_styles_mut(style);
+        let here = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf())).unwrap_or_default();
+        let saved = || cc.storage.and_then(|s| s.get_string("game")).filter(|g| !g.is_empty());
+        let found = || mods::find_game().map(|g| g.display().to_string());
+        let game = if is_game(&here) { here.display().to_string() } else { saved().or_else(found).unwrap_or_default() };
+        Self::new(game, fs::read(here.join("dinput8.dll")).ok(), pad::listen(cc.egui_ctx.clone()))
     }
 
     fn game(&self) -> PathBuf {
@@ -63,6 +136,7 @@ impl Manager {
 
     fn refresh(&mut self) {
         self.mods.clear();
+        self.icon = None;
         if is_game(&self.game()) {
             self.problem = mods::problem(&self.game(), self.dll.as_deref());
             match mods::list(&self.folder()) {
@@ -106,61 +180,91 @@ impl Manager {
         self.picking = Some(rx);
     }
 
+    /// Steam's on-screen keyboard only opens by itself for apps that ask for it.
+    fn keyboard(&mut self, field: &Response) {
+        let touched = field.clicked() && field.ctx.input(|i| i.pointer.any_click());
+        if (touched || self.pressed && field.has_focus()) && std::env::var_os("SteamDeck").is_some_and(|v| v == "1") {
+            if let Err(e) = Command::new("steam").arg("steam://open/keyboard").spawn() {
+                self.message = Err(format!("The keyboard did not open, press Steam + X: {e}"));
+            }
+        }
+    }
+
     fn toolbar(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            let label = ui.label("Game folder");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.add_enabled(self.picking.is_none(), Button::new("Browse...")).clicked() {
-                    self.pick_folder(ui.ctx());
-                }
-                let field = ui.add(TextEdit::singleline(&mut self.game).desired_width(f32::INFINITY));
-                if field.labelled_by(label.id).changed() {
-                    self.refresh();
-                }
-            });
-        });
-        if !is_game(&self.game()) {
+        let ready = is_game(&self.game());
+        if ready {
+            self.actions(ui);
+        }
+        if self.settings || !ready {
+            self.settings(ui, ready);
+        }
+        if !ready {
             ui.label("Choose the folder the game is installed in, the one with KINGDOM HEARTS II FINAL MIX.exe.");
             return;
         }
         match self.problem.clone() {
             Ok(None) => (),
             Ok(Some(p)) => {
-                ui.horizontal(|ui| {
-                    ui.colored_label(ui.visuals().warn_fg_color, p);
+                ui.horizontal_wrapped(|ui| {
                     if ui.button("Set up").clicked() {
                         let r = mods::set_up(&self.game(), self.dll.as_deref());
                         self.done(r.map(|()| "The game is ready for mods".into()));
                     }
+                    ui.colored_label(ui.visuals().warn_fg_color, p);
                 });
             }
             Err(e) => {
                 ui.colored_label(ui.visuals().error_fg_color, e);
             }
         }
-        if cfg!(target_os = "linux") {
-            ui.horizontal(|ui| {
-                ui.label("Steam launch option:");
-                ui.code(LAUNCH);
-                if ui.button("Copy").clicked() {
-                    ui.ctx().copy_text(LAUNCH.into());
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            let label = ui.label("Add a mod");
-            let field = ui.add(TextEdit::singleline(&mut self.repo).hint_text("author/repository on GitHub"));
-            let enter = field.labelled_by(label.id).lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.button("Install").clicked() || enter {
-                let (folder, repo) = (self.folder(), std::mem::take(&mut self.repo));
-                self.message = Ok(format!("Installing {repo}..."));
-                self.start(ui.ctx(), move || mods::install(&folder, &repo));
-            }
+    }
+
+    fn actions(&mut self, ui: &mut egui::Ui) {
+        row(ui, Layout::right_to_left(Align::Center), |ui| {
+            ui.toggle_value(&mut self.settings, "Settings");
             if ui.add_enabled(!self.mods.is_empty(), Button::new("Update all")).clicked() {
                 let folder = self.folder();
                 self.message = Ok("Looking for updates...".into());
                 self.start(ui.ctx(), move || mods::update_all(&folder));
             }
+            let install = ui.button("Install").clicked();
+            let field = ui.add(field(&mut self.repo, "Add a mod: author/repository on GitHub"));
+            self.keyboard(&field);
+            if install || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let (folder, repo) = (self.folder(), std::mem::take(&mut self.repo));
+                self.message = Ok(format!("Installing {repo}..."));
+                self.start(ui.ctx(), move || mods::install(&folder, &repo));
+            }
+        });
+    }
+
+    fn settings(&mut self, ui: &mut egui::Ui, ready: bool) {
+        row(ui, Layout::left_to_right(Align::Center), |ui| {
+            let label = ui.label("Game folder");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.add_enabled(self.picking.is_none(), Button::new("Browse...")).clicked() {
+                    self.pick_folder(ui.ctx());
+                }
+                let field = ui.add(field(&mut self.game, "")).labelled_by(label.id);
+                self.keyboard(&field);
+                if field.changed() {
+                    self.refresh();
+                }
+            });
+        });
+        if !ready {
+            return;
+        }
+        if cfg!(target_os = "linux") {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(LAUNCH.into());
+                }
+                ui.label("Steam launch option:");
+                ui.code(LAUNCH);
+            });
+        }
+        ui.horizontal_wrapped(|ui| {
             if ui.button("Open mods folder").clicked() {
                 let open = if cfg!(windows) { "explorer" } else { "xdg-open" };
                 let opened = fs::create_dir_all(self.folder()).and_then(|()| Command::new(open).arg(self.folder()).spawn());
@@ -174,38 +278,101 @@ impl Manager {
         });
     }
 
+    /// Falls back to the winning mod.
+    fn current(&self) -> Option<usize> {
+        self.mods.iter().position(|m| m.name == self.selected).or(self.mods.len().checked_sub(1))
+    }
+
+    fn details(&mut self, ui: &mut egui::Ui) {
+        let Some(m) = self.current().map(|i| &self.mods[i]) else { return };
+        if self.icon.as_ref().is_none_or(|(name, _)| *name != m.name) {
+            self.icon = Some((m.name.clone(), load_icon(ui.ctx(), &m.dir)));
+        }
+        let room = vec2(ui.available_width(), ui.available_height() * 0.4);
+        // A new mod starts at its top.
+        ScrollArea::vertical().id_salt(&m.name).auto_shrink(false).show(ui, |ui| {
+            if let Some((_, Some(icon))) = &self.icon {
+                ui.add(egui::Image::new(icon).fit_to_original_size(1.0).max_size(room));
+            }
+            ui.heading(&m.title);
+            if let Some(author) = &m.author {
+                ui.label(format!("By {author}"));
+            }
+            if !m.on {
+                ui.weak("Turned off");
+            }
+            ui.separator();
+            ui.label(if m.about.is_empty() { "This mod has no description." } else { &m.about });
+            ui.separator();
+            ui.weak(match m.dir.read_link() {
+                Ok(target) => format!("Folder: {} (a link to {})", m.name, target.display()),
+                Err(_) => format!("Folder: {}", m.name),
+            });
+        });
+    }
+
     /// The winning mod is on top, the way OpenKH shows them.
     fn list(&mut self, ui: &mut egui::Ui) {
-        if self.mods.is_empty() {
+        let Some(selected) = self.current() else {
             ui.label("No mods yet. Install one above, or put its folder in the mods folder.");
             return;
-        }
+        };
         ui.weak("When two mods change the same thing, the higher one wins. Changes apply the next time the game starts.");
         let (mut switch, mut swap) = (None, None);
+        let follow = std::mem::take(&mut self.follow);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let last = self.mods.len() - 1;
             for (i, m) in self.mods.iter().enumerate().rev() {
-                ui.push_id(&m.name, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.add_enabled(i < last, Button::new("Up")).clicked() {
+                // A fixed id, so the focus stays with the mod when it moves to another row.
+                ui.scope_builder(egui::UiBuilder::new().scope_id(Id::unique(("mod", &m.name))), |ui| {
+                    row(ui, Layout::right_to_left(Align::Center), |ui| {
+                        let remove = ui.button("Remove");
+                        if remove.clicked() {
+                            self.removing = Some((i, remove.id));
+                        }
+                        // Dimmed instead of disabled at the ends, or a controller would skip to another row's button.
+                        let arrow = |ui: &mut egui::Ui, text: &str, works: bool| {
+                            let text = RichText::new(text);
+                            ui.button(if works { text } else { text.weak() })
+                        };
+                        let down = arrow(ui, "Down", i > 0);
+                        let up = arrow(ui, "Up", i < last);
+                        if up.clicked() && i < last {
                             swap = Some((i, i + 1));
                         }
-                        if ui.add_enabled(i > 0, Button::new("Down")).clicked() {
+                        if down.clicked() && i > 0 {
                             swap = Some((i, i - 1));
                         }
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui.button("Remove").clicked() {
-                                self.removing = Some(i);
-                            }
-                            ui.with_layout(Layout::left_to_right(Align::Center).with_main_wrap(false), |ui| {
+                        let left = Layout::left_to_right(Align::Center);
+                        let (check, title) = ui
+                            .with_layout(left, |ui| {
                                 let mut on = m.on;
-                                if ui.checkbox(&mut on, RichText::new(&m.title).strong()).on_hover_text(&m.name).changed() {
+                                let check = ui.add_sized([TOUCH, TOUCH], egui::Checkbox::without_text(&mut on));
+                                check.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &m.title));
+                                if check.changed() {
                                     switch = Some((i, on));
                                 }
-                                let about = egui::Label::new(RichText::new(m.about.replace(['\r', '\n'], " ")).weak());
-                                ui.add(about.truncate());
-                            });
-                        });
+                                let text = RichText::new(&m.title).strong();
+                                let title = Button::selectable(i == selected, text).truncate();
+                                // As wide as the row allows, to be easy to touch.
+                                let fill = left.with_main_justify(true).with_main_align(Align::Min);
+                                (check, ui.with_layout(fill, |ui| ui.add(title)).inner)
+                            })
+                            .inner;
+                        if i == selected {
+                            self.entry = Some(title.id);
+                        }
+                        for r in [&remove, &down, &up, &check, &title] {
+                            if r.has_focus() {
+                                self.in_list = true;
+                            }
+                            if r.clicked() || r.has_focus() {
+                                self.selected = m.name.clone();
+                            }
+                            if r.gained_focus() || follow && r.has_focus() {
+                                r.scroll_to_me(None);
+                            }
+                        }
                     });
                 });
             }
@@ -216,13 +383,15 @@ impl Manager {
         }
         if let Some((a, b)) = swap {
             self.mods.swap(a, b);
+            self.follow = true;
             let r = mods::save_order(&self.folder(), self.mods.iter().map(|m| &m.name[..]));
             self.done(r.map(|()| String::new()));
         }
     }
 
     fn confirm_removal(&mut self, ui: &mut egui::Ui) {
-        let Some(m) = self.removing.and_then(|i| self.mods.get(i)) else { return };
+        let Some((i, asked)) = self.removing else { return };
+        let Some(m) = self.mods.get(i) else { return };
         let answer = egui::Modal::new(egui::Id::unique("remove")).show(ui.ctx(), |ui| {
             ui.heading(format!("Remove {}?", m.title));
             ui.label(if m.dir.is_symlink() {
@@ -231,9 +400,11 @@ impl Manager {
                 "Its folder and everything in it will be deleted."
             });
             ui.horizontal(|ui| {
-                let yes = ui.button("Remove").clicked();
-                let no = ui.button("Cancel").clicked();
-                (yes || no).then_some(yes)
+                let (yes, no) = (ui.button("Remove"), ui.button("Cancel"));
+                if !yes.has_focus() && !no.has_focus() {
+                    no.request_focus();
+                }
+                (yes.clicked() || no.clicked()).then_some(yes.clicked())
             })
             .inner
         });
@@ -243,12 +414,72 @@ impl Manager {
         }
         if answer.inner.is_some() || answer.should_close() {
             self.removing = None;
+            self.refocus = Some(asked);
         }
     }
 }
 
 impl eframe::App for Manager {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // Arrow keys move the same way the D-pad does, except inside a text field.
+        if !ctx.text_edit_focused() {
+            raw.events.retain(|e| {
+                let egui::Event::Key { key, pressed: true, modifiers: egui::Modifiers::NONE, .. } = e else { return true };
+                self.step = Some(match key {
+                    Key::ArrowUp => FocusDirection::Up,
+                    Key::ArrowDown => FocusDirection::Down,
+                    Key::ArrowLeft => FocusDirection::Left,
+                    Key::ArrowRight => FocusDirection::Right,
+                    _ => return true,
+                });
+                false
+            });
+        }
+        self.pressed = false;
+        for p in self.pad.try_iter() {
+            self.pad_used = true;
+            let key = match p {
+                Pad::Move(d) => {
+                    self.step = Some(d);
+                    continue;
+                }
+                Pad::Select => {
+                    self.pressed = true;
+                    Key::Space
+                }
+                Pad::Back if self.removing.is_some() => Key::Escape,
+                // Escape would also drop the focus.
+                Pad::Back => {
+                    self.settings = false;
+                    continue;
+                }
+            };
+            for pressed in [true, false] {
+                raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+            }
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        if let Some(id) = self.refocus {
+            // A dialog keeps the focus from everything behind it for one frame after it closes.
+            if ui.memory(|m| m.top_modal_layer().is_none()) {
+                ui.memory_mut(|m| m.request_focus(id));
+                self.refocus = None;
+            }
+            ui.ctx().request_repaint();
+        }
+        let step = self.step.take();
+        if let Some(d) = step {
+            // Not sent as arrow keys, because a text field would keep those for its cursor.
+            let focused = ui.memory(|m| m.focused()).is_some();
+            // Everything in a row is equally far below the wide text field, so say where to go.
+            let enter = !focused || !self.in_list && d == FocusDirection::Down && self.problem == Ok(None);
+            match self.entry {
+                Some(id) if enter && self.removing.is_none() => ui.memory_mut(|m| m.request_focus(id)),
+                _ => ui.memory_mut(|m| m.move_focus(if focused { d } else { FocusDirection::Next })),
+            }
+        }
         if let Some(job) = &self.job {
             let result = match job.try_recv() {
                 Err(TryRecvError::Empty) => None,
@@ -272,25 +503,154 @@ impl eframe::App for Manager {
         let idle = self.job.is_none();
         egui::Panel::top("toolbar").show(ui, |ui| ui.add_enabled_ui(idle, |ui| self.toolbar(ui)));
         egui::Panel::bottom("message").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if !idle {
-                    ui.spinner();
-                }
-                match &self.message {
-                    Ok(m) => ui.label(m),
-                    Err(e) => ui.colored_label(ui.visuals().error_fg_color, e),
-                }
+            // A long list of failed updates must not push the mods off a small screen.
+            ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    if !idle {
+                        ui.spinner();
+                    }
+                    match &self.message {
+                        Ok(m) if m.is_empty() && self.pad_used => ui.weak("D-pad: move    A: select    B: back"),
+                        Ok(m) => ui.label(m),
+                        Err(e) => ui.colored_label(ui.visuals().error_fg_color, e),
+                    }
+                });
             });
         });
+        self.entry = None;
+        self.in_list = false;
+        // On a small screen there is no room for the settings and the mods.
+        let show = is_game(&self.game()) && !self.settings;
+        if show && !self.mods.is_empty() {
+            let width = ui.available_width() * 0.4;
+            egui::Panel::right("details").resizable(false).exact_size(width).show(ui, |ui| self.details(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| {
-            if is_game(&self.game()) {
+            if show {
                 ui.add_enabled_ui(idle, |ui| self.list(ui));
             }
         });
         self.confirm_removal(ui);
+        // The focus lands at the end of this frame, so the list scrolls to it in the next one.
+        if step.is_some() || ui.input(|i| i.key_pressed(Key::Tab)) {
+            self.follow = true;
+            ui.ctx().request_repaint();
+        }
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         storage.set_string("game", self.game.clone());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::App;
+    use std::sync::mpsc::Sender;
+
+    struct Rig {
+        ctx: egui::Context,
+        app: Manager,
+        pad: Sender<Pad>,
+    }
+
+    impl Rig {
+        fn frame(&mut self) {
+            let screen = egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0));
+            let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
+            self.app.raw_input_hook(&self.ctx, &mut raw);
+            let app = &mut self.app;
+            self.ctx.run_ui(raw, |ui| app.ui(ui, &mut eframe::Frame::_new_kittest())).textures_delta.clear();
+        }
+        fn press(&mut self, p: Pad) {
+            self.pad.send(p).unwrap();
+            (0..40).for_each(|_| self.frame());
+        }
+        fn focus(&self) -> Option<egui::Rect> {
+            let id = self.ctx.memory(|m| m.focused())?;
+            Some(self.ctx.read_response(id)?.rect)
+        }
+    }
+
+    #[test]
+    fn a_controller_reaches_everything() {
+        let game = std::env::temp_dir().join(format!("keyhole-pad-{}", std::process::id()));
+        fs::create_dir_all(game.join("Image/dt")).unwrap();
+        for i in 10..40 {
+            fs::create_dir_all(game.join(format!("mods/m{i}/kh2"))).unwrap();
+        }
+        fs::write(game.join("dinput8.dll"), "keyhole.log order.txt").unwrap();
+        let (pad, rx) = channel();
+        let ctx = egui::Context::default();
+        ctx.all_styles_mut(style);
+        let mut t = Rig { ctx, app: Manager::new(game.display().to_string(), None, rx), pad };
+        let jpeg = game.join("mods/m39/icon.png");
+        image::RgbImage::new(2, 2).save_with_format(jpeg, image::ImageFormat::Jpeg).unwrap();
+        fs::write(game.join("mods/m38/icon.png"), "not a picture").unwrap();
+        let icon = |t: &Rig| t.app.icon.as_ref().map(|(name, i)| (name.clone(), i.is_some()));
+        let top = |t: &Rig| t.app.mods.last().unwrap().name.clone();
+        t.frame();
+
+        // The first press lands on a title. The toolbar is one up, and down comes back.
+        t.press(Pad::Move(FocusDirection::Down));
+        let title = t.focus().unwrap();
+        t.press(Pad::Move(FocusDirection::Up));
+        assert!(t.focus().unwrap().bottom() < title.top());
+        t.press(Pad::Move(FocusDirection::Down));
+        assert_eq!(t.focus(), Some(title));
+        assert_eq!(icon(&t), Some(("m39".into(), true)));
+        t.press(Pad::Move(FocusDirection::Down));
+        assert_eq!(icon(&t), Some(("m38".into(), false)), "a broken icon is left out");
+        t.press(Pad::Move(FocusDirection::Up));
+        t.press(Pad::Select);
+        assert!(t.app.mods.last().unwrap().on, "the title only selects");
+        t.press(Pad::Move(FocusDirection::Left));
+        t.press(Pad::Select);
+        assert!(!t.app.mods.last().unwrap().on, "select turns the mod off");
+        t.press(Pad::Select);
+
+        t.app.settings = true;
+        t.press(Pad::Back);
+        assert!(!t.app.settings);
+
+        // "Up" does nothing for the first mod. "Down" moves it, and the focus follows.
+        t.press(Pad::Move(FocusDirection::Right));
+        t.press(Pad::Move(FocusDirection::Right));
+        t.press(Pad::Select);
+        assert_eq!(top(&t), "m39");
+        t.press(Pad::Move(FocusDirection::Right));
+        t.press(Pad::Select);
+        assert_eq!(top(&t), "m38");
+        t.press(Pad::Select);
+        assert_eq!(t.app.mods[27].name, "m39");
+        assert_eq!(t.app.selected, "m39");
+        t.press(Pad::Move(FocusDirection::Down));
+        assert_eq!(t.app.selected, "m36", "the details follow the focus");
+
+        // Every mod can be reached, and stays on screen.
+        for _ in 0..40 {
+            t.press(Pad::Move(FocusDirection::Down));
+            let r = t.focus().expect("focus was lost");
+            assert!(r.top() >= 0.0 && r.bottom() <= 800.0, "off screen: {r:?}");
+            assert!(r.height() >= TOUCH, "too small to touch: {r:?}");
+        }
+        let before = t.focus();
+        t.press(Pad::Move(FocusDirection::Right));
+        t.press(Pad::Select);
+        assert!(t.app.removing.is_some());
+        t.press(Pad::Back);
+        assert!(t.app.removing.is_none() && t.app.mods.len() == 30);
+        assert_eq!(t.focus().unwrap().y_range(), before.unwrap().y_range(), "back where it was");
+
+        // Cancel has the focus first, so a double press never deletes.
+        t.press(Pad::Select);
+        t.press(Pad::Select);
+        assert!(t.app.removing.is_none() && t.app.mods.len() == 30);
+        t.press(Pad::Select);
+        t.press(Pad::Move(FocusDirection::Left));
+        t.press(Pad::Select);
+        assert_eq!(t.app.mods.len(), 29);
+        fs::remove_dir_all(&game).unwrap();
     }
 }

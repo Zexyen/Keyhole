@@ -18,7 +18,8 @@ mod folder. Everything else comes from the untouched archives.
 
 ## Mod manager
 
-Put `keyhole-manager` and `dinput8.dll` in the same folder, run the manager and choose the game folder.
+Put `keyhole-manager` and `dinput8.dll` in the same folder and run the manager. It looks for the game in
+your Steam libraries. If it isn't there, choose the game folder.
 
 - "Set up" copies the DLL into the game folder and renames Panacea's `version.dll` to `version.dll.off`.
 - Mods install from GitHub as `author/repository`. This and "Update all" need Git on the computer.
@@ -26,6 +27,10 @@ Put `keyhole-manager` and `dinput8.dll` in the same folder, run the manager and 
 - Turning a mod off puts a `_` in front of its folder name.
 
 On Linux, set the launch option from step 3 below in Steam.
+
+It also works with a controller: D-pad or left stick to move, A to select, B to go back. On a Steam Deck,
+add the manager to Steam as a non-Steam game so Steam passes the controls on. Selecting a text field
+opens the on-screen keyboard, or press Steam + X.
 
 ## Install by hand
 
@@ -71,6 +76,8 @@ recipe asks for are read from the `.pkg` when the game loads the file.
     keyhole check <game folder> kh2 [mods folder]                      build every override, list problems
 
 ## Build and test
+
+On Linux the manager needs the libudev headers.
 
     cargo build --release --workspace
     cargo build --release --workspace --target x86_64-pc-windows-gnu

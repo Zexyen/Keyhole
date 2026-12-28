@@ -12,6 +12,8 @@ pub struct Mod {
     pub name: String,
     pub on: bool,
     pub title: String,
+    pub author: Option<String>,
+    /// Its description, or why it does nothing.
     pub about: String,
 }
 
@@ -33,6 +35,28 @@ fn read(path: &Path) -> Res<Option<Vec<u8>>> {
     }
 }
 
+pub fn is_game(dir: &Path) -> bool {
+    dir.join("Image/dt").is_dir()
+}
+
+/// Looks through the Steam libraries, so nobody has to browse for the folder with a controller.
+pub fn find_game() -> Option<PathBuf> {
+    let home = std::env::home_dir()?;
+    let steam = [
+        home.join(".local/share/Steam"),
+        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+        "C:/Program Files (x86)/Steam".into(),
+    ];
+    let lists = steam.iter().filter_map(|s| fs::read_to_string(s.join("steamapps/libraryfolders.vdf")).ok());
+    lists.flat_map(|l| libraries(&l)).map(|l| l.join("steamapps/common/KINGDOM HEARTS -HD 1.5+2.5 ReMIX-")).find(|g| is_game(g))
+}
+
+/// Lines look like `"path"  "D:\\Games"`.
+fn libraries(vdf: &str) -> Vec<PathBuf> {
+    let path = |l: &str| Some(l.trim().strip_prefix("\"path\"")?.trim().trim_matches('"').replace("\\\\", "\\").into());
+    vdf.lines().filter_map(path).collect()
+}
+
 fn is_mod(dir: &Path) -> bool {
     dir.join("mod.yml").is_file() || ["kh2", "kh1", "bbs", "recom"].iter().any(|g| dir.join(g).is_dir())
 }
@@ -45,13 +69,13 @@ pub fn list(mods: &Path) -> Res<Vec<Mod>> {
     let describe = |dir: PathBuf| {
         let name = mod_name(&dir);
         let recipe = dir.join("mod.yml");
-        let (title, about) = match recipe::about(&recipe) {
-            _ if !is_mod(&dir) => (None, "Does nothing: it has no mod.yml and no game folder".into()),
-            _ if !recipe.is_file() => (None, String::new()),
-            Ok([title, author, text]) => (title, [author, text].into_iter().flatten().collect::<Vec<_>>().join(": ")),
-            Err(e) => (None, format!("Can't be read: {e}")),
+        let (title, author, about) = match recipe::about(&recipe) {
+            _ if !is_mod(&dir) => (None, None, "Does nothing: it has no mod.yml and no game folder".into()),
+            _ if !recipe.is_file() => (None, None, String::new()),
+            Ok([title, author, text]) => (title, author, text.unwrap_or_default()),
+            Err(e) => (None, None, format!("Can't be read: {e}")),
         };
-        Mod { on: enabled(&dir), title: title.unwrap_or_else(|| name.clone()), about, name, dir }
+        Mod { on: enabled(&dir), title: title.unwrap_or_else(|| name.clone()), author, about, name, dir }
     };
     Ok(at(mods, all_mods(mods))?.into_iter().map(describe).collect())
 }
@@ -233,7 +257,7 @@ mod tests {
         save_order(&t.0, ["c", "B"].into_iter()).unwrap();
         assert_eq!(t.names(), named(&[("c", false), ("B", true), ("a", true)]));
         let l = list(&t.0).unwrap();
-        assert_eq!((&l[2].title[..], &l[2].about[..]), ("First", "Me: Hi"));
+        assert_eq!((&l[2].title[..], l[2].author.as_deref(), &l[2].about[..]), ("First", Some("Me"), "Hi"));
         set_enabled(&l[0], true).unwrap();
         set_enabled(&l[1], false).unwrap();
         assert_eq!(t.names(), named(&[("c", true), ("B", false), ("a", true)]));
@@ -251,6 +275,12 @@ mod tests {
         std::os::unix::fs::symlink(&real.0, t.0.join("x")).unwrap();
         remove(&list(&t.0).unwrap()[0]).unwrap();
         assert!(t.names().is_empty() && real.0.join("mod.yml").is_file());
+    }
+
+    #[test]
+    fn steam_libraries() {
+        let vdf = "\"0\"\n{\n\t\"path\"\t\t\"/mnt/My Games\"\n\t\"label\"\t\"\"\n\t\"path\"\t\t\"D:\\\\Steam\"\n}";
+        assert_eq!(libraries(vdf), [PathBuf::from("/mnt/My Games"), PathBuf::from("D:\\Steam")]);
     }
 
     #[test]
