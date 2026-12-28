@@ -28,6 +28,9 @@ your Steam libraries. If it isn't there, choose the game folder.
 
 On Linux, set the launch option from step 3 below in Steam.
 
+On screens up to 800 lines, like the Steam Deck's, it uses larger controls for touch. Larger screens get a
+denser list with the icons in it.
+
 It also works with a controller: D-pad or left stick to move, A to select, B to go back. On a Steam Deck,
 add the manager to Steam as a non-Steam game so Steam passes the controls on. Selecting a text field
 opens the on-screen keyboard, or press Steam + X.

@@ -1,18 +1,22 @@
 #![windows_subsystem = "windows"]
+mod icons;
 mod mods;
 mod pad;
 
 use eframe::egui::{self, Align, Button, Color32, FocusDirection, Id, Key, Layout, Response, RichText, ScrollArea, Stroke, TextEdit, vec2};
+use icons::Icons;
 use mods::{Mod, is_game};
 use pad::Pad;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::{fs, thread};
 
 const LAUNCH: &str = r#"WINEDLLOVERRIDES="dinput8=n,b" %command%"#;
-/// Big enough for a finger on a Steam Deck.
-const TOUCH: f32 = 48.0;
+/// Screens with no more lines than a Steam Deck's get the touch layout.
+const SMALL: f32 = 800.0;
+/// Icon size in the PC layout's list.
+const ICON: f32 = 40.0;
 
 fn main() -> eframe::Result {
     let window = egui::ViewportBuilder::default().with_inner_size([1100.0, 700.0]).with_min_inner_size([800.0, 480.0]);
@@ -20,38 +24,37 @@ fn main() -> eframe::Result {
     eframe::run_native("Keyhole", options, Box::new(|cc| Ok(Box::new(Manager::open(cc)))))
 }
 
-fn style(s: &mut egui::Style) {
-    s.text_styles.values_mut().for_each(|f| f.size *= 1.4);
-    s.spacing.interact_size.y = TOUCH;
-    s.spacing.button_padding = vec2(14.0, 6.0);
+/// Goes by the screen's real pixels, so a small window or a scaled laptop screen still counts as a PC.
+fn small_screen(ctx: &egui::Context, raw: &egui::RawInput) -> bool {
+    let window = raw.screen_rect.map(|r| r.size());
+    // The shorter side, because the Deck's screen is built in sideways.
+    raw.viewport().monitor_size.or(window).is_none_or(|s| (s.min_elem() * ctx.pixels_per_point()).round() <= SMALL)
+}
+
+fn style(s: &mut egui::Style, small: bool) {
+    let base = egui::Style::default();
+    (s.text_styles, s.spacing) = (base.text_styles, base.spacing);
+    // Big enough for a finger, or just comfortable for a mouse.
+    let (text, height, padding, check) = if small { (1.4, 48.0, 14.0, 28.0) } else { (1.15, 32.0, 10.0, 20.0) };
+    s.text_styles.values_mut().for_each(|f| f.size *= text);
+    s.spacing.interact_size.y = height;
+    s.spacing.button_padding = vec2(padding, 6.0);
     s.spacing.item_spacing = vec2(8.0, 6.0);
-    s.spacing.icon_width = 28.0;
-    s.spacing.icon_width_inner = 18.0;
+    s.spacing.icon_width = check;
+    s.spacing.icon_width_inner = check * 0.65;
     // The focused control has to stand out from across a room.
     let focus = Stroke::new(3.0, if s.visuals.dark_mode { Color32::from_rgb(90, 170, 255) } else { Color32::from_rgb(0, 90, 200) });
     s.visuals.widgets.active.bg_stroke = focus;
     s.visuals.selection.stroke = focus;
 }
 
-/// Mods without a readable icon.png go without. Many are really a JPEG, so the name can't be trusted.
-fn load_icon(ctx: &egui::Context, dir: &Path) -> Option<egui::TextureHandle> {
-    let icon = image::load_from_memory(&fs::read(dir.join("icon.png")).ok()?).ok()?.into_rgba8();
-    let size = [icon.width() as usize, icon.height() as usize];
-    // The graphics card can't hold more, and trying would crash.
-    if size.iter().any(|s| *s > ctx.input(|i| i.max_texture_side)) {
-        return None;
-    }
-    let image = egui::ColorImage::from_rgba_unmultiplied(size, &icon);
-    Some(ctx.load_texture("icon", image, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear))))
+/// A full-width line that is only as tall as it has to be.
+fn row(ui: &mut egui::Ui, height: f32, layout: Layout, add: impl FnOnce(&mut egui::Ui)) {
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), height), layout.with_main_wrap(false), add);
 }
 
-/// A full-width line that is only as tall as its buttons.
-fn row(ui: &mut egui::Ui, layout: Layout, add: impl FnOnce(&mut egui::Ui)) {
-    ui.allocate_ui_with_layout(vec2(ui.available_width(), TOUCH), layout.with_main_wrap(false), add);
-}
-
-fn field<'a>(text: &'a mut String, hint: &str) -> TextEdit<'a> {
-    TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY).min_size(vec2(0.0, TOUCH)).align(egui::Align2::LEFT_CENTER)
+fn field<'a>(height: f32, text: &'a mut String, hint: &str) -> TextEdit<'a> {
+    TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY).min_size(vec2(0.0, height)).align(egui::Align2::LEFT_CENTER)
 }
 
 struct Manager {
@@ -74,8 +77,9 @@ struct Manager {
     pad: Receiver<Pad>,
     /// Name of the mod the details are about.
     selected: String,
-    /// The icon on show, if it has one, and the name of its mod.
-    icon: Option<(String, Option<egui::TextureHandle>)>,
+    icons: Icons,
+    /// The layout in use, touch or PC.
+    small: Option<bool>,
     /// Where a controller enters the list, while the list is showing.
     entry: Option<Id>,
     /// The focus is on a mod.
@@ -106,7 +110,8 @@ impl Manager {
             pad,
             pad_used: false,
             selected: String::new(),
-            icon: None,
+            icons: Icons::new(),
+            small: None,
             entry: None,
             in_list: false,
             pressed: false,
@@ -118,7 +123,6 @@ impl Manager {
     }
 
     fn open(cc: &eframe::CreationContext) -> Self {
-        cc.egui_ctx.all_styles_mut(style);
         let here = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.to_path_buf())).unwrap_or_default();
         let saved = || cc.storage.and_then(|s| s.get_string("game")).filter(|g| !g.is_empty());
         let found = || mods::find_game().map(|g| g.display().to_string());
@@ -136,7 +140,6 @@ impl Manager {
 
     fn refresh(&mut self) {
         self.mods.clear();
-        self.icon = None;
         if is_game(&self.game()) {
             self.problem = mods::problem(&self.game(), self.dll.as_deref());
             match mods::list(&self.folder()) {
@@ -220,7 +223,8 @@ impl Manager {
     }
 
     fn actions(&mut self, ui: &mut egui::Ui) {
-        row(ui, Layout::right_to_left(Align::Center), |ui| {
+        let height = ui.spacing().interact_size.y;
+        row(ui, height, Layout::right_to_left(Align::Center), |ui| {
             ui.toggle_value(&mut self.settings, "Settings");
             if ui.add_enabled(!self.mods.is_empty(), Button::new("Update all")).clicked() {
                 let folder = self.folder();
@@ -228,7 +232,7 @@ impl Manager {
                 self.start(ui.ctx(), move || mods::update_all(&folder));
             }
             let install = ui.button("Install").clicked();
-            let field = ui.add(field(&mut self.repo, "Add a mod: author/repository on GitHub"));
+            let field = ui.add(field(height, &mut self.repo, "Add a mod: author/repository on GitHub"));
             self.keyboard(&field);
             if install || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 let (folder, repo) = (self.folder(), std::mem::take(&mut self.repo));
@@ -239,15 +243,17 @@ impl Manager {
     }
 
     fn settings(&mut self, ui: &mut egui::Ui, ready: bool) {
-        row(ui, Layout::left_to_right(Align::Center), |ui| {
+        let height = ui.spacing().interact_size.y;
+        row(ui, height, Layout::left_to_right(Align::Center), |ui| {
             let label = ui.label("Game folder");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.add_enabled(self.picking.is_none(), Button::new("Browse...")).clicked() {
                     self.pick_folder(ui.ctx());
                 }
-                let field = ui.add(field(&mut self.game, "")).labelled_by(label.id);
+                let field = ui.add(field(height, &mut self.game, "")).labelled_by(label.id);
                 self.keyboard(&field);
                 if field.changed() {
+                    self.icons = Icons::new();
                     self.refresh();
                 }
             });
@@ -273,6 +279,7 @@ impl Manager {
                 }
             }
             if ui.button("Refresh").clicked() {
+                self.icons = Icons::new();
                 self.done(Ok(String::new()));
             }
         });
@@ -283,15 +290,13 @@ impl Manager {
         self.mods.iter().position(|m| m.name == self.selected).or(self.mods.len().checked_sub(1))
     }
 
-    fn details(&mut self, ui: &mut egui::Ui) {
+    fn details(&self, ui: &mut egui::Ui) {
         let Some(m) = self.current().map(|i| &self.mods[i]) else { return };
-        if self.icon.as_ref().is_none_or(|(name, _)| *name != m.name) {
-            self.icon = Some((m.name.clone(), load_icon(ui.ctx(), &m.dir)));
-        }
         let room = vec2(ui.available_width(), ui.available_height() * 0.4);
         // A new mod starts at its top.
         ScrollArea::vertical().id_salt(&m.name).auto_shrink(false).show(ui, |ui| {
-            if let Some((_, Some(icon))) = &self.icon {
+            // The PC layout has it next to the title in the list.
+            if let Some(icon) = self.icons.get(&m.name).filter(|_| self.small == Some(true)) {
                 ui.add(egui::Image::new(icon).fit_to_original_size(1.0).max_size(room));
             }
             ui.heading(&m.title);
@@ -320,12 +325,15 @@ impl Manager {
         ui.weak("When two mods change the same thing, the higher one wins. Changes apply the next time the game starts.");
         let (mut switch, mut swap) = (None, None);
         let follow = std::mem::take(&mut self.follow);
+        let small = self.small == Some(true);
+        let control = ui.spacing().interact_size.y;
+        let height = if small { control } else { ICON };
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let last = self.mods.len() - 1;
             for (i, m) in self.mods.iter().enumerate().rev() {
                 // A fixed id, so the focus stays with the mod when it moves to another row.
                 ui.scope_builder(egui::UiBuilder::new().scope_id(Id::unique(("mod", &m.name))), |ui| {
-                    row(ui, Layout::right_to_left(Align::Center), |ui| {
+                    row(ui, height, Layout::right_to_left(Align::Center), |ui| {
                         let remove = ui.button("Remove");
                         if remove.clicked() {
                             self.removing = Some((i, remove.id));
@@ -347,10 +355,21 @@ impl Manager {
                         let (check, title) = ui
                             .with_layout(left, |ui| {
                                 let mut on = m.on;
-                                let check = ui.add_sized([TOUCH, TOUCH], egui::Checkbox::without_text(&mut on));
+                                let check = ui.add_sized([control, control], egui::Checkbox::without_text(&mut on));
                                 check.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &m.title));
                                 if check.changed() {
                                     switch = Some((i, on));
+                                }
+                                if !small {
+                                    let (place, icon) = ui.allocate_exact_size(vec2(ICON, ICON), egui::Sense::CLICK);
+                                    if let Some(texture) = self.icons.get(&m.name) {
+                                        let size = texture.resolution_vec2();
+                                        let fit = egui::Rect::from_center_size(place.center(), size * (ICON / size.max_elem()));
+                                        egui::Image::new(texture).paint_at(ui, fit);
+                                    }
+                                    if icon.clicked() {
+                                        self.selected = m.name.clone();
+                                    }
                                 }
                                 let text = RichText::new(&m.title).strong();
                                 let title = Button::selectable(i == selected, text).truncate();
@@ -379,6 +398,7 @@ impl Manager {
         });
         if let Some((i, on)) = switch {
             let r = mods::set_enabled(&self.mods[i], on);
+            self.icons.retry(&self.mods[i].name);
             self.done(r.map(|()| String::new()));
         }
         if let Some((a, b)) = swap {
@@ -421,6 +441,11 @@ impl Manager {
 
 impl eframe::App for Manager {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        let small = small_screen(ctx, raw);
+        if self.small != Some(small) {
+            self.small = Some(small);
+            ctx.all_styles_mut(|s| style(s, small));
+        }
         // Arrow keys move the same way the D-pad does, except inside a text field.
         if !ctx.text_edit_focused() {
             raw.events.retain(|e| {
@@ -488,6 +513,7 @@ impl eframe::App for Manager {
             };
             if let Some(r) = result {
                 self.job = None;
+                self.icons = Icons::new();
                 self.done(r);
             }
         }
@@ -495,6 +521,7 @@ impl eframe::App for Manager {
             Some(Ok(dir)) => {
                 self.picking = None;
                 self.game = dir.display().to_string();
+                self.icons = Icons::new();
                 self.done(Ok(String::new()));
             }
             Some(Err(TryRecvError::Disconnected)) => self.picking = None,
@@ -521,6 +548,7 @@ impl eframe::App for Manager {
         self.in_list = false;
         // On a small screen there is no room for the settings and the mods.
         let show = is_game(&self.game()) && !self.settings;
+        self.icons.update(ui.ctx(), &self.mods);
         if show && !self.mods.is_empty() {
             let width = ui.available_width() * 0.4;
             egui::Panel::right("details").resizable(false).exact_size(width).show(ui, |ui| self.details(ui));
@@ -553,11 +581,12 @@ mod tests {
         ctx: egui::Context,
         app: Manager,
         pad: Sender<Pad>,
+        screen: egui::Vec2,
     }
 
     impl Rig {
         fn frame(&mut self) {
-            let screen = egui::Rect::from_min_size(Default::default(), vec2(1280.0, 800.0));
+            let screen = egui::Rect::from_min_size(Default::default(), self.screen);
             let mut raw = egui::RawInput { screen_rect: Some(screen), ..Default::default() };
             self.app.raw_input_hook(&self.ctx, &mut raw);
             let app = &mut self.app;
@@ -574,8 +603,31 @@ mod tests {
     }
 
     #[test]
-    fn a_controller_reaches_everything() {
-        let game = std::env::temp_dir().join(format!("keyhole-pad-{}", std::process::id()));
+    fn a_controller_reaches_everything_on_a_deck() {
+        controller_reaches_everything("deck", vec2(1280.0, 800.0), 48.0);
+    }
+
+    #[test]
+    fn a_controller_reaches_everything_on_a_pc() {
+        controller_reaches_everything("pc", vec2(1920.0, 1080.0), 32.0);
+    }
+
+    #[test]
+    fn the_layout_goes_by_the_real_screen() {
+        let ctx = egui::Context::default();
+        let small = |screen: Option<egui::Vec2>, window| {
+            let mut raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Default::default(), window)), ..Default::default() };
+            raw.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().monitor_size = screen;
+            small_screen(&ctx, &raw)
+        };
+        let window = vec2(900.0, 500.0);
+        assert!(small(Some(vec2(1280.0, 800.0)), window) && small(Some(vec2(800.0, 1280.0)), window));
+        assert!(!small(Some(vec2(1920.0, 1080.0)), window), "a small window on a PC");
+        assert!(small(None, window));
+    }
+
+    fn controller_reaches_everything(name: &str, screen: egui::Vec2, touch: f32) {
+        let game = std::env::temp_dir().join(format!("keyhole-{name}-{}", std::process::id()));
         fs::create_dir_all(game.join("Image/dt")).unwrap();
         for i in 10..40 {
             fs::create_dir_all(game.join(format!("mods/m{i}/kh2"))).unwrap();
@@ -583,12 +635,10 @@ mod tests {
         fs::write(game.join("dinput8.dll"), "keyhole.log order.txt").unwrap();
         let (pad, rx) = channel();
         let ctx = egui::Context::default();
-        ctx.all_styles_mut(style);
-        let mut t = Rig { ctx, app: Manager::new(game.display().to_string(), None, rx), pad };
+        let mut t = Rig { ctx, app: Manager::new(game.display().to_string(), None, rx), pad, screen };
         let jpeg = game.join("mods/m39/icon.png");
         image::RgbImage::new(2, 2).save_with_format(jpeg, image::ImageFormat::Jpeg).unwrap();
         fs::write(game.join("mods/m38/icon.png"), "not a picture").unwrap();
-        let icon = |t: &Rig| t.app.icon.as_ref().map(|(name, i)| (name.clone(), i.is_some()));
         let top = |t: &Rig| t.app.mods.last().unwrap().name.clone();
         t.frame();
 
@@ -599,10 +649,12 @@ mod tests {
         assert!(t.focus().unwrap().bottom() < title.top());
         t.press(Pad::Move(FocusDirection::Down));
         assert_eq!(t.focus(), Some(title));
-        assert_eq!(icon(&t), Some(("m39".into(), true)));
-        t.press(Pad::Move(FocusDirection::Down));
-        assert_eq!(icon(&t), Some(("m38".into(), false)), "a broken icon is left out");
-        t.press(Pad::Move(FocusDirection::Up));
+        let waited = std::time::Instant::now();
+        while t.app.icons.get("m39").is_none() {
+            assert!(waited.elapsed().as_secs() < 10, "the icon never loaded");
+            t.frame();
+        }
+        assert!(t.app.icons.get("m38").is_none(), "a broken icon is left out");
         t.press(Pad::Select);
         assert!(t.app.mods.last().unwrap().on, "the title only selects");
         t.press(Pad::Move(FocusDirection::Left));
@@ -632,8 +684,8 @@ mod tests {
         for _ in 0..40 {
             t.press(Pad::Move(FocusDirection::Down));
             let r = t.focus().expect("focus was lost");
-            assert!(r.top() >= 0.0 && r.bottom() <= 800.0, "off screen: {r:?}");
-            assert!(r.height() >= TOUCH, "too small to touch: {r:?}");
+            assert!(r.top() >= 0.0 && r.bottom() <= screen.y, "off screen: {r:?}");
+            assert!(r.height() >= touch, "too small to touch: {r:?}");
         }
         let before = t.focus();
         t.press(Pad::Move(FocusDirection::Right));
