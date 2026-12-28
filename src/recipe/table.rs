@@ -5,6 +5,8 @@ use yaml_rust2::Yaml;
 pub struct Field {
     /// `Name`, or `Name|OtherName` where mods use both. `_` is padding.
     names: &'static str,
+    /// For `Name(A,B)`, a list of small records whose values are stored one after the other.
+    parts: &'static str,
     kind: &'static str,
     count: usize,
     pub off: usize,
@@ -18,7 +20,8 @@ pub fn layout(spec: &'static str) -> (Vec<Field>, usize) {
     for item in spec.split_whitespace() {
         let (names, kind) = item.split_once(':').unwrap();
         let (kind, count) = kind.split_once('*').map_or((kind, 1), |(k, n)| (k, n.parse().unwrap()));
-        fields.push(Field { names, kind, count, off });
+        let (names, parts) = names.strip_suffix(')').and_then(|n| n.split_once('(')).unwrap_or((names, ""));
+        fields.push(Field { names, parts, kind, count, off });
         off += count * width(kind) * (kind != "l") as usize;
     }
     (fields, off)
@@ -86,6 +89,11 @@ impl Field {
             }
             Ok(())
         };
+        let flat = v.as_vec().filter(|_| !self.parts.is_empty()).map(|records| {
+            let values = records.iter().flat_map(|r| self.parts.split(',').map(|p| r[p].clone()));
+            Yaml::Array(values.map(|v| if v.is_badvalue() { Yaml::Integer(0) } else { v }).collect())
+        });
+        let v = flat.as_ref().unwrap_or(v);
         match v {
             Yaml::Array(a) if a.len() > self.count => Err(format!("{}: more than {} values", self.names, self.count)),
             // An empty list means "not specified". A short one leaves the rest at zero.
@@ -136,6 +144,16 @@ const ITEM_TYPES: &str = "consumable boost keyblade staff shield pingweapon auro
     dummyweapon rikuweapon simbaweapon jacksparrowweapon tronweapon armor accessory synthesis recipe magic ability \
     summon form map report";
 
+const WORLDS: &str = "zz|worldzz endofsea twilighttown destinyisland hollowbastion beastscastle olympuscoliseum agrabah \
+    thelandofdragons hundredacrewood|100acrewood prideland atlantica disneycastle timelessriver halloweentown worldmap \
+    portroyal spaceparanoids theworldthatneverwas";
+
+/// The id of a world, from its number or its name.
+pub fn world(v: &Yaml) -> Res<i64> {
+    let id = number(v).map(|n| n as i64).or_else(|| named_value("jigsaw", "World", &scalar(v)?));
+    id.ok_or_else(|| format!("unknown world {v:?}"))
+}
+
 /// Names mods may write instead of numbers. Flag names are bits and can be combined with commas.
 fn named_value(table: &str, field: &str, text: &str) -> Option<i64> {
     let (names, flags) = match (table, field.split('|').next()?) {
@@ -159,11 +177,17 @@ fn named_value(table: &str, field: &str, text: &str) -> Option<i64> {
         ("atkp", "Flags") => ("bghit limitpax land capturepax thankyou killboss", true),
         ("atkp", "Kind") => ("combofinisher aircombofinisher reactioncommand", true),
         ("limt", "Character" | "Summon") => ("none sora donald goofy", false),
+        ("arif", "Flags") => ("isknownarea indoorarea monochrome noshadow hasglow", true),
+        ("jigsaw", "Picture") => ("awakening heart duality frontier daylight sunset", false),
+        ("jigsaw", "World") => (WORLDS, false),
+        ("recipe", "Unlock") => ("recipe freedevelopment1 freedevelopment2 freedevelopment3", false),
+        ("condition", "Type") => ("item shopupgrade", false),
+        ("condition", "ItemCollect") => ("stack unique", false),
         _ => return None,
     };
     let index = |t: &str| {
         let t: String = t.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-        names.split_whitespace().position(|n| n == t).map(|i| i as i64)
+        names.split_whitespace().position(|n| n.split('|').any(|n| n == t)).map(|i| i as i64)
     };
     if flags { text.split(',').map(|t| index(t).map(|i| 1 << i)).sum() } else { index(text) }
 }

@@ -9,7 +9,8 @@ licenses/OpenKH.txt. They were rewritten in Rust and changed:
 - src/hook.rs and src/plugins.rs: running plugins and LuaBackend, from OpenKh.Research.Panacea
 - src/pkg.rs and src/sbox.in: decrypting the archives, from OpenKh.Egs
 - src/recipe/: the mod.yml methods and the names, codes and layouts of the game's data, from
-  OpenKh.Patcher, OpenKh.Kh2 and OpenKh.Command.Bdxio
+  OpenKh.Patcher, OpenKh.Kh2, OpenKh.Kh1, OpenKh.Bbs and OpenKh.Command.Bdxio. japanese.txt holds the
+  character tables of OpenKh.Kh2
 
 The AppImage also contains the libraries listed in licenses/crates/crates.txt, with their license
 files next to it. Those without a license file are used under the Apache License 2.0.

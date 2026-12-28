@@ -137,7 +137,7 @@ impl Overlay {
                         }
                     }
                     // Recipes name every language, but each release only has some of them.
-                    (_, Change::Recipe(_)) if !archives.has(&hash(&rel)) && !by_path.contains_key(&rel) => absent += 1,
+                    (_, Change::Recipe(r)) if !r.is_whole() && !archives.has(&hash(&rel)) && !by_path.contains_key(&rel) => absent += 1,
                     (_, Change::Internal(from)) if !archives.has(&hash(from)) => absent += 1,
                     _ => by_path.entry(rel).or_default().0.push(change),
                 }
@@ -302,10 +302,12 @@ fn attach(
     let originals = orig.map_or(&[][..], |o| &o.assets);
     let mut out: Vec<Asset> = Vec::new();
     let relocate = |a: &Asset| {
-        if a.target < 0 {
+        let old = &orig.unwrap().data;
+        // KH1 numbers some assets past the end of the file, and those aren't places in it.
+        if a.target < 0 || offset(a.target) as usize >= old.len() {
             return Some(a.target);
         }
-        let to = bar::relocate(&orig.unwrap().data, data, offset(a.target) as usize)?;
+        let to = bar::relocate(old, data, offset(a.target) as usize)?;
         Some(to as i32 | (a.target & !OFFSET_BITS))
     };
     let moved: Vec<Option<i32>> = originals.iter().map(relocate).collect();

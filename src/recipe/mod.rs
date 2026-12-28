@@ -1,9 +1,11 @@
 //! OpenKH `mod.yml` recipes, applied to originals in memory.
+mod arc;
 mod area;
 mod bdx;
 mod image;
 mod lists;
 mod msg;
+mod system;
 mod table;
 mod yaml;
 
@@ -100,7 +102,7 @@ pub fn read(file: &Path, game: &str, log: &dyn Fn(&str)) -> Res<Vec<(String, Cha
             optional += 1;
             continue;
         }
-        let change = if is(asset, "method", "copy") {
+        let change = if is(asset, "method", "copy") || asset["method"].is_badvalue() {
             let Some((source, name)) = sources(asset).first().and_then(|s| Some((s, scalar(&s["name"])?))) else {
                 log(&format!("{}: skipped an asset with no source", file.display()));
                 continue;
@@ -130,6 +132,11 @@ pub fn read(file: &Path, game: &str, log: &dyn Fn(&str)) -> Res<Vec<(String, Cha
 }
 
 impl Recipe {
+    /// Whether the mod ships everything the file holds, so it doesn't have to be in the game already.
+    pub fn is_whole(&self) -> bool {
+        ["imgd", "imd", "fac"].iter().any(|m| is(&self.asset, "method", m))
+    }
+
     pub fn apply(&self, data: &[u8], game_file: &dyn Fn(&str) -> Res<Vec<u8>>, log: &dyn Fn(&str)) -> Res<Vec<u8>> {
         self.convert(&self.asset, data, game_file, log)
     }
@@ -141,11 +148,15 @@ impl Recipe {
         game_file: &dyn Fn(&str) -> Res<Vec<u8>>,
         log: &dyn Fn(&str),
     ) -> Res<Vec<u8>> {
-        let method = node["method"].as_str().unwrap_or_default().to_lowercase();
-        if method == "binarc" {
-            return self.container(node, data, game_file, log);
+        let method = node["method"].as_str().unwrap_or("copy").to_lowercase();
+        match method.as_str() {
+            "binarc" | "bar" => return self.container(node, data, game_file, log),
+            "bbsarc" => return self.arc(node, data, game_file, log),
+            _ => (),
         }
-        let mut data = data.to_vec();
+        // These are made from scratch, the others change what is there.
+        let mut data = if method == "fac" { vec![] } else { data.to_vec() };
+        let mut next_image = 0;
         for source in sources(node) {
             let name = scalar(&source["name"]).ok_or("a source has no name")?;
             if is(source, "type", "internal") {
@@ -168,10 +179,28 @@ impl Recipe {
                 }
                 "spawnpoint" | "areadataspawn" => area::spawns(&load(&path)?)?,
                 "bdscript" => bdx::compile(&text(&path)?).map_err(|e| format!("{}: {e}", path.display()))?,
-                "imgd" => image::imgd(&bytes(&path)?)?,
-                "imgz" => {
-                    let index = index(source).unwrap_or(0);
-                    image::replace(&data, index, image::imgd(&bytes(&path)?)?)?
+                "synthpatch" => {
+                    let kind = source["type"].as_str().ok_or("the list has no type")?;
+                    lists::synthesis(kind, &data, &load(&path)?, log)?
+                }
+                "kh1ardresource" => arc::kh1_names(&data, &load(&path)?)?,
+                "imgd" | "imd" | "imgz" | "imz" | "fac" => {
+                    let image = image::imgd(&bytes(&path)?, source["isSwizzled"].as_bool() == Some(true));
+                    let image = image.map_err(|e| format!("{}: {e}", path.display()))?;
+                    match method.as_str() {
+                        "imgd" | "imd" => image,
+                        "fac" => {
+                            data.extend(image);
+                            data.resize(data.len().next_multiple_of(0x800), 0);
+                            data
+                        }
+                        _ => {
+                            // Images without a number follow the one before.
+                            let at = index(source).filter(|i| *i > 0).unwrap_or(next_image);
+                            next_image = at + 1;
+                            image::replace(&data, at, image)?
+                        }
+                    }
                 }
                 _ => return Err(format!("method {method:?} is not supported")),
             };
@@ -186,6 +215,15 @@ impl Recipe {
         game_file: &dyn Fn(&str) -> Res<Vec<u8>>,
         log: &dyn Fn(&str),
     ) -> Res<Vec<u8>> {
+        let mut new = b"BAR\x01".to_vec();
+        if data.is_empty() {
+            let kind = &node["motionsetType"];
+            let named = ["default", "player", "raw"].iter().position(|n| is(node, "motionsetType", n));
+            let kind = named.or(table::number(kind).map(|n| n as usize)).unwrap_or(0);
+            new.extend([0; 8]);
+            new.extend((kind as u32).to_le_bytes());
+        }
+        let data = if data.is_empty() { &new } else { data };
         let entries = bar::parse(data).ok_or("the original is not a BAR file")?;
         let mut out: Vec<(Entry, Vec<u8>)> = entries.iter().map(|e| (*e, e.data.to_vec())).collect();
         for sub in sources(node) {
@@ -211,5 +249,39 @@ impl Recipe {
         // An entry that was added but then failed would be an empty file to the game.
         out.retain(|(e, d)| e.off != 0 || !d.is_empty());
         Ok(bar::pack(data, &out))
+    }
+
+    fn arc(
+        &self,
+        node: &Yaml,
+        data: &[u8],
+        game_file: &dyn Fn(&str) -> Res<Vec<u8>>,
+        log: &dyn Fn(&str),
+    ) -> Res<Vec<u8>> {
+        let mut entries = arc::parse(data).ok_or("the original is not an ARC file")?;
+        for sub in sources(node) {
+            let label = scalar(&sub["name"]).unwrap_or_default();
+            let mut patch = || {
+                if label.is_empty() || label.len() > 16 {
+                    return Err("the name must be 1 to 16 characters".to_string());
+                }
+                let mut name = [0; 16];
+                name[..label.len()].copy_from_slice(label.as_bytes());
+                let old = entries.iter_mut().find(|e| e.name == name);
+                if old.as_ref().is_some_and(|e| e.link != 0) {
+                    return Err("it only points at a file in another place".into());
+                }
+                let data = self.convert(sub, old.as_ref().map_or(&[], |e| &e.data), game_file, log)?;
+                match old {
+                    Some(e) => e.data = data,
+                    None => entries.push(arc::Entry { name, link: 0, data }),
+                }
+                Ok(())
+            };
+            if let Err(e) = patch() {
+                log(&format!("{}: entry {label} left as it was: {e}", self.dir.display()));
+            }
+        }
+        Ok(arc::pack(&entries))
     }
 }
