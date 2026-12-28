@@ -1,32 +1,39 @@
 //! What OpenKH's Panacea does besides replacing files: runs the plugin DLLs and Lua scripts mods ship.
 //! They have to be real files, so they are copied out of the mods at every start.
-use crate::overlay::{files, mod_dirs, walk};
+use crate::games::GAMES;
+use crate::overlay::{files, list_dir, mod_dirs, walk};
 use crate::pkg::i32_at;
 use crate::recipe::Change;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::{fs, io};
 
 pub fn game(exe: &Path) -> Option<&'static str> {
-    Some(match &exe.file_name()?.to_string_lossy().to_lowercase()[..] {
-        "kingdom hearts final mix.exe" => "kh1",
-        "kingdom hearts ii final mix.exe" => "kh2",
-        "kingdom hearts re_chain of memories.exe" => "recom",
-        "kingdom hearts birth by sleep final mix.exe" => "bbs",
-        _ => return None,
-    })
+    let name = exe.file_name()?;
+    GAMES.iter().find(|g| name.eq_ignore_ascii_case(g.exe)).map(|g| g.id)
 }
 
 pub fn is_plugin(rel: &str) -> bool {
     rel.starts_with("dll/") || rel.starts_with("scripts/")
 }
 
-/// Whether a mod that is on needs LuaBackend.
+/// Every mod that is on in a game's list. Most people only have mods for some of the games.
+fn enabled_mods(mods: &Path, game: &str) -> io::Result<Vec<PathBuf>> {
+    let list = list_dir(mods, game);
+    if list.is_dir() { mod_dirs(&list) } else { Ok(vec![]) }
+}
+
+/// Whether a mod that is on needs LuaBackend, in any game's list.
 pub fn has_scripts(mods: &Path) -> io::Result<bool> {
     let script = |(rel, c): &(String, Change)| {
         rel.starts_with("scripts/") && rel.to_lowercase().ends_with(".lua") && matches!(c, Change::File(_))
     };
     let of = |dir: &Path, game| files(dir, game, &|_| ()).ok().flatten().is_some_and(|f| f.iter().any(script));
-    Ok(mod_dirs(mods)?.iter().any(|dir| ["kh2", "kh1", "bbs", "recom"].iter().any(|g| of(dir, g))))
+    for g in &GAMES {
+        if enabled_mods(mods, g.id)?.iter().any(|dir| of(dir, g.id)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Fills `to` with the `dll` and `scripts` folders of every mod that is on.
@@ -42,7 +49,7 @@ pub fn stage(mods: &Path, game: &str, to: &Path, log: &dyn Fn(&str)) -> io::Resu
             fs::remove_file(p)?;
         }
     }
-    for dir in mod_dirs(mods)? {
+    for dir in enabled_mods(mods, game)? {
         // Overlay::load reports mods that can't be read.
         for (rel, change) in files(&dir, game, &|_| ()).ok().flatten().unwrap_or_default() {
             let Change::File(from) = change else { continue };
@@ -137,6 +144,24 @@ mod tests {
         names.sort();
         assert_eq!(names, ["kh2/dll/A.dll", "kh2/scripts/lib/b.lua", "kh2/scripts/save.txt"]);
         assert!(logged.get() == 1 && !t.join("out.lua").exists());
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn each_game_runs_the_scripts_of_its_own_list() {
+        let t = std::env::temp_dir().join(format!("keyhole-lists-{}", std::process::id()));
+        let run = |game: &str| {
+            let _ = fs::remove_dir_all(t.join("run"));
+            stage(&t.join("mods"), game, &t.join("run"), &|_| ()).unwrap();
+            t.join("run/scripts/a.lua").exists()
+        };
+        fs::create_dir_all(t.join("mods/kh1/a")).unwrap();
+        assert!(!has_scripts(&t.join("mods")).unwrap() && !run("kh1") && !run("bbs"), "no list is an empty list");
+        // It doesn't say which game it's for, so the list decides.
+        fs::write(t.join("mods/kh1/a/mod.yml"), "assets:\n- {name: scripts/a.lua, source: [{name: a.lua}]}").unwrap();
+        fs::write(t.join("mods/kh1/a/a.lua"), "").unwrap();
+        assert!(has_scripts(&t.join("mods")).unwrap() && run("kh1") && !run("kh2") && !run("bbs"));
+        assert_eq!(game(Path::new("/g/Kingdom Hearts Dream Drop Distance.EXE")), Some("kh3d"));
         fs::remove_dir_all(&t).unwrap();
     }
 

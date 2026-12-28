@@ -1,25 +1,24 @@
-//! Starts Kingdom Hearts II itself, without Steam's launch option and the collection's launcher.
-use crate::mods::{Res, at, steam, values};
+//! Starts a game itself, without Steam's launch option and the collection's launcher.
+use crate::mods::{RELEASES, Res, at, release, steam, values};
+use dinput8::games::Game;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
-const EXE: &str = "KINGDOM HEARTS II FINAL MIX.exe";
-const APP: &str = "2552430";
-
-pub fn start(game: &Path) -> Res<Child> {
-    if !game.join("steam_api64.dll").exists() {
+pub fn start(folder: &Path, game: &Game) -> Res<Child> {
+    let app = RELEASES[release(game)].app;
+    if !folder.join("steam_api64.dll").exists() {
         return Err("Only the Steam version of the game can be started from here".into());
     }
-    let mut command = if cfg!(windows) { Command::new(game.join(EXE)) } else { proton(game, steam())? };
+    let mut command = if cfg!(windows) { Command::new(folder.join(game.exe)) } else { proton(folder, game.exe, app, steam())? };
     // Without these the game asks Steam to start the launcher instead.
-    command.current_dir(game).envs([("SteamAppId", APP), ("SteamGameId", APP)]);
+    command.current_dir(folder).envs([("SteamAppId", app), ("SteamGameId", app)]);
     command.spawn().map_err(|e| format!("The game did not start: {e}"))
 }
 
 /// What Steam runs, with the same Proton and the same prefix, but for another exe.
-fn proton(game: &Path, steam: impl IntoIterator<Item = (PathBuf, Vec<PathBuf>)>) -> Res<Command> {
+fn proton(game: &Path, exe: &str, app: &str, steam: impl IntoIterator<Item = (PathBuf, Vec<PathBuf>)>) -> Res<Command> {
     let game = at(game, game.canonicalize())?;
     let library = game.ancestors().nth(3).unwrap_or(&game);
     let holds_game = |l: &PathBuf| l.canonicalize().is_ok_and(|l| l == library);
@@ -28,7 +27,7 @@ fn proton(game: &Path, steam: impl IntoIterator<Item = (PathBuf, Vec<PathBuf>)>)
         .find(|(_, l)| l.iter().any(holds_game))
         .ok_or("The game folder is not in one of your Steam libraries, so it can't be started from here")?;
 
-    let prefix = library.join("steamapps/compatdata").join(APP);
+    let prefix = library.join("steamapps/compatdata").join(app);
     let info = fs::read_to_string(prefix.join("config_info"))
         .map_err(|_| "Start the game from Steam once, so Steam can prepare Proton for it")?;
     // The prefix lists folders of the Proton that made it. Steam's container has the system's under /run/host.
@@ -58,8 +57,8 @@ fn proton(game: &Path, steam: impl IntoIterator<Item = (PathBuf, Vec<PathBuf>)>)
             c
         }
     };
-    command.arg("run").arg(game.join(EXE));
-    command.env("STEAM_COMPAT_APP_ID", APP);
+    command.arg("run").arg(game.join(exe));
+    command.env("STEAM_COMPAT_APP_ID", app);
     command.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam);
     command.env("STEAM_COMPAT_DATA_PATH", prefix);
     command.env("STEAM_COMPAT_INSTALL_PATH", &game);
@@ -73,6 +72,9 @@ fn proton(game: &Path, steam: impl IntoIterator<Item = (PathBuf, Vec<PathBuf>)>)
 mod tests {
     use super::*;
 
+    const EXE: &str = "GAME.exe";
+    const APP: &str = "2552430";
+
     #[test]
     fn runs_the_exe_in_the_prefix_steam_made() {
         let root = std::env::temp_dir().join(format!("keyhole-play-{}", std::process::id()));
@@ -82,7 +84,7 @@ mod tests {
             fs::write(p, data).unwrap();
         };
         let (steam, library) = (root.join("steam"), root.join("games"));
-        let start = || proton(&library.join("steamapps/common/KH"), [(steam.clone(), vec![steam.clone(), library.clone()])]);
+        let start = || proton(&library.join("steamapps/common/KH"), EXE, APP, [(steam.clone(), vec![steam.clone(), library.clone()])]);
         put("games/steamapps/common/KH/x", "");
         assert!(start().unwrap_err().contains("from Steam once"), "no prefix yet");
 
@@ -103,7 +105,7 @@ mod tests {
         // Some builds of Proton run on the system itself.
         put("steam/P 9/toolmanifest.vdf", "");
         assert_eq!(start().unwrap().get_program(), tool);
-        assert!(proton(&library.join("steamapps/common/KH"), []).is_err());
+        assert!(proton(&library.join("steamapps/common/KH"), EXE, APP, []).is_err());
         fs::remove_dir_all(&root).unwrap();
     }
 }

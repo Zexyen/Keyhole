@@ -2,7 +2,17 @@
 
 # Keyhole
 
-Proof of concept: mod Kingdom Hearts II (PC) without extracting it.
+Proof of concept: mod the Kingdom Hearts games on PC without extracting them.
+
+| Game | Name in mods | State |
+|---|---|---|
+| Kingdom Hearts II | `kh2` | Used in the game |
+| Kingdom Hearts | `kh1` | Real mods build without errors, not tried in the game |
+| Re:Chain of Memories | `recom` | Real mods build without errors, not tried in the game |
+| Birth by Sleep | `bbs` | Real mods build without errors, not tried in the game |
+| Dream Drop Distance (HD 2.8) | `kh3d` | Untested, written from OpenKH's source |
+
+0.2 Birth by Sleep and Kingdom Hearts III use another engine and are not supported.
 
 ## How it works
 
@@ -39,18 +49,24 @@ window and crash dumps.
 ## Mod manager
 
 On Linux, run `Keyhole-x86_64.AppImage`, which has the DLL inside. Otherwise put `keyhole-manager` and
-`dinput8.dll` in the same folder and run the manager. It looks for the game in
-your Steam libraries. If it isn't there, choose the game folder.
+`dinput8.dll` in the same folder and run the manager. It looks for the games in
+your Steam libraries. If one isn't there, choose its folder.
+
+The row at the top switches between the games. Each one has its own mods, with their own order. Dream Drop Distance
+is in a separate Steam release, so it has its own game folder and needs its own "Set up".
 
 - "Set up" copies the DLL into the game folder and renames Panacea's `version.dll` to `version.dll.off`.
 - If a mod that is on has Lua scripts, "Set up" also downloads
   [LuaBackend](https://github.com/Sirius902/LuaBackend) and configures it. An existing
   `LuaBackend.toml` is kept.
 - Mods install from GitHub as `author/repository`. Git is built in.
-- The top of the list wins, like in OpenKH. The order is saved in `mods/order.txt`, last line wins.
+- The top of the list wins, like in OpenKH. The order is saved in `order.txt` next to the mods, last line wins.
+- A mod that says it's for another game isn't installed. Many don't say, so pick the right game first.
+- Mods for only KH1, Re:CoM or Birth by Sleep used to be in the same list as KH2's. "Set up" moves them to their own.
+  It leaves mods for several games in KH2's list, so install those again for each other game.
 - Turning a mod off puts a `_` in front of its folder name.
 
-"Play" starts Kingdom Hearts II with your mods, without the collection's launcher. On Linux it uses the Proton
+"Play" starts the selected game with your mods, without the collection's launcher. On Linux it uses the Proton
 version and prefix the game last used in Steam, so start it from Steam once before. Steam has to be running, and it only
 works with the Steam version of the game. Steam Cloud does not sync saves around "Play", only when you start the
 game from Steam.
@@ -82,7 +98,12 @@ What was loaded, merged or ignored is written to `keyhole.log` in the game folde
     mods/<mod name>/kh2/obj/P_EX100.mdlx
     mods/<mod name>/kh2/remastered/obj/P_EX100.mdlx/-0.dds
 
-Mods apply in the order of `mods/order.txt`, then the rest alphabetically, and later ones win. Start a folder name with `_` to turn it off.
+The other games have their own folder of mods inside `mods`, named as in the table at the top. The mods in it look the same:
+
+    mods/kh1/<mod name>/kh1/xa_ex_0010.mdls
+    mods/kh1/<mod name>/mod.yml
+
+Mods apply in the order of `order.txt` in the same folder, then the rest alphabetically, and later ones win. Start a folder name with `_` to turn it off.
 A folder built by OpenKH's mod manager has this layout, so it can be linked in as one mod.
 
 ### OpenKH mods
@@ -92,6 +113,9 @@ A folder built by OpenKH's mod manager has this layout, so it can be linked in a
 Mods with a `mod.yml` work as they are, with no build step and no extracted game. The originals a
 recipe asks for are read from the `.pkg` when the game loads the file.
 
+- Game: a `mod.yml` without a `game` is for the game whose folder it's in.
+- HD assets: KH1, Re:CoM and Dream Drop Distance find them by name, so mods can add new ones, as in Panacea. In KH1
+  the name of a new image has to be its place in the file, such as `-16ecb0.dds`.
 - Order: OpenKH's list puts the winning mod first, here the last name wins. The mod manager
   shows the winner on top. Without it, number the folders from the bottom of that list to the top
   (`01 ...`, `02 ...`).

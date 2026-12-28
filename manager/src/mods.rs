@@ -1,5 +1,6 @@
 //! Everything the manager does to the game folder.
-use dinput8::overlay::{ORDER, all_mods, enabled, mod_name};
+use dinput8::games::{GAMES, Game};
+use dinput8::overlay::{ORDER, all_mods, enabled, game_dir, list_dir, mod_name};
 use dinput8::{plugins, recipe};
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -36,8 +37,26 @@ fn read(path: &Path) -> Res<Option<Vec<u8>>> {
     }
 }
 
-pub fn is_game(dir: &Path) -> bool {
-    dir.join("Image/dt").is_dir()
+/// What Steam sells, a folder with one or more of the games in it.
+pub struct Release {
+    pub app: &'static str,
+    folder: &'static str,
+    /// What the manager remembers its folder under.
+    pub key: &'static str,
+}
+
+pub static RELEASES: [Release; 2] = [
+    Release { app: "2552430", folder: "KINGDOM HEARTS -HD 1.5+2.5 ReMIX-", key: "game" },
+    Release { app: "2552440", folder: "KINGDOM HEARTS HD 2.8 Final Chapter Prologue", key: "game28" },
+];
+
+/// Which of `RELEASES` a game is in.
+pub fn release(game: &Game) -> usize {
+    usize::from(game.id == "kh3d")
+}
+
+pub fn is_game(dir: &Path, game: &Game) -> bool {
+    dir.join("Image/dt").is_dir() && dir.join(game.exe).is_file()
 }
 
 /// Every Steam on this computer, with its libraries.
@@ -55,9 +74,9 @@ pub fn steam() -> impl Iterator<Item = (PathBuf, Vec<PathBuf>)> {
 }
 
 /// Looks through the Steam libraries, so nobody has to browse for the folder with a controller.
-pub fn find_game() -> Option<PathBuf> {
+pub fn find_game(game: &Game) -> Option<PathBuf> {
     let libraries = steam().flat_map(|(_, l)| l);
-    libraries.map(|l| l.join("steamapps/common/KINGDOM HEARTS -HD 1.5+2.5 ReMIX-")).find(|g| is_game(g))
+    libraries.map(|l| l.join("steamapps/common").join(RELEASES[release(game)].folder)).find(|d| is_game(d, game))
 }
 
 /// Lines in Steam's files look like `"path"  "D:\\Games"`.
@@ -66,23 +85,36 @@ pub fn values(vdf: &str, key: &str) -> impl Iterator<Item = String> {
     vdf.lines().filter_map(value)
 }
 
-fn is_mod(dir: &Path) -> bool {
-    dir.join("mod.yml").is_file() || ["kh2", "kh1", "bbs", "recom"].iter().any(|g| dir.join(g).is_dir())
+/// A mod's title, author and description, and the games it says it's for.
+fn read_about(dir: &Path) -> Res<([Option<String>; 3], Vec<&'static Game>)> {
+    let recipe = dir.join("mod.yml");
+    if recipe.is_file() {
+        return recipe::about(&recipe).map_err(|e| format!("Can't be read: {e}"));
+    }
+    let games: Vec<_> = GAMES.iter().filter(|g| game_dir(dir, g.id).is_some()).collect();
+    if games.is_empty() { Err("Does nothing: it has no mod.yml and no game folder".into()) } else { Ok((Default::default(), games)) }
+}
+
+/// The same for a mod in this game's list, or why it does nothing there.
+fn about(dir: &Path, game: &Game) -> Res<[Option<String>; 3]> {
+    let (about, games) = read_about(dir)?;
+    if games.is_empty() || games.iter().any(|g| g.id == game.id) {
+        return Ok(about);
+    }
+    let titles: Vec<_> = games.iter().map(|g| g.title).collect();
+    Err(format!("Does nothing for {}: it's a mod for {}", game.title, titles.join(" and ")))
 }
 
 /// In the order they apply, so the last one wins.
-pub fn list(mods: &Path) -> Res<Vec<Mod>> {
+pub fn list(mods: &Path, game: &Game) -> Res<Vec<Mod>> {
     if !mods.exists() {
         return Ok(vec![]);
     }
     let describe = |dir: PathBuf| {
         let name = mod_name(&dir);
-        let recipe = dir.join("mod.yml");
-        let (title, author, about) = match recipe::about(&recipe) {
-            _ if !is_mod(&dir) => (None, None, "Does nothing: it has no mod.yml and no game folder".into()),
-            _ if !recipe.is_file() => (None, None, String::new()),
+        let (title, author, about) = match about(&dir, game) {
             Ok([title, author, text]) => (title, author, text.unwrap_or_default()),
-            Err(e) => (None, None, format!("Can't be read: {e}")),
+            Err(e) => (None, None, e),
         };
         Mod { on: enabled(&dir), title: title.unwrap_or_else(|| name.clone()), author, about, name, dir }
     };
@@ -171,14 +203,18 @@ fn pull(dir: &Path) -> Result<bool, git2::Error> {
     Ok(true)
 }
 
-pub fn install(mods: &Path, input: &str) -> Res<String> {
+pub fn install(mods: &Path, game: &Game, input: &str) -> Res<String> {
     let (author, name) = repo(input).ok_or("Type a mod as author/repository, or paste its GitHub link")?;
-    install_from(mods, &format!("https://github.com/{author}/{name}"), &format!("{author}-{name}"))
+    install_from(mods, game, &format!("https://github.com/{author}/{name}"), &format!("{author}-{name}"))
 }
 
-fn install_from(mods: &Path, url: &str, name: &str) -> Res<String> {
+fn names(mods: &Path) -> Res<Vec<String>> {
     at(mods, fs::create_dir_all(mods))?;
-    let mut names: Vec<String> = at(mods, all_mods(mods))?.iter().map(|d| mod_name(d)).collect();
+    Ok(at(mods, all_mods(mods))?.iter().map(|d| mod_name(d)).collect())
+}
+
+fn install_from(mods: &Path, game: &Game, url: &str, name: &str) -> Res<String> {
+    let mut names = names(mods)?;
     if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return Err(format!("{name} is already installed"));
     }
@@ -188,9 +224,9 @@ fn install_from(mods: &Path, url: &str, name: &str) -> Res<String> {
         at(&tmp, fs::remove_dir_all(&tmp))?;
     }
     git(clone(url, &tmp))?;
-    if !is_mod(&tmp) {
+    if let Err(e) = about(&tmp, game) {
         at(&tmp, fs::remove_dir_all(&tmp))?;
-        return Err(format!("{url} is not a mod: it has no mod.yml and no game folder"));
+        return Err(format!("{name} was not installed. {e}"));
     }
     at(&tmp, fs::rename(&tmp, mods.join(name)))?;
     names.push(name.into());
@@ -227,7 +263,8 @@ fn dll_outdated(game: &Path, ours: Option<&[u8]>) -> Res<bool> {
         Some(d) if !has(&d, "keyhole.log") => {
             Err("dinput8.dll in the game folder belongs to another mod, move it away to use Keyhole".into())
         }
-        Some(d) => Ok(ours.map_or(!has(&d, ORDER), |o| o != d)),
+        // The newest thing the manager counts on is that each game has its own list.
+        Some(d) => Ok(ours.map_or(!has(&d, "Dream Drop Distance"), |o| o != d)),
     }
 }
 
@@ -313,6 +350,27 @@ pub fn problem(game: &Path, ours: Option<&[u8]>) -> Res<Option<&'static str>> {
     })
 }
 
+/// Every game used to share the list that's now KH2's. Moves the mods that are only for another game to its own.
+fn split_list(mods: &Path) -> Res<()> {
+    for dir in at(mods, all_mods(mods))? {
+        let Ok((_, games)) = read_about(&dir) else { continue };
+        let [game] = games[..] else { continue };
+        // A relative link would point nowhere from another folder.
+        if game.id == "kh2" || dir.read_link().is_ok_and(|to| to.is_relative()) {
+            continue;
+        }
+        let list = list_dir(mods, game.id);
+        let mut names = names(&list)?;
+        if names.contains(&mod_name(&dir)) {
+            continue;
+        }
+        at(&dir, fs::rename(&dir, list.join(dir.file_name().unwrap())))?;
+        names.push(mod_name(&dir));
+        save_order(&list, names.iter().map(String::as_str))?;
+    }
+    Ok(())
+}
+
 pub fn set_up(game: &Path, ours: Option<&[u8]>) -> Res<()> {
     let outdated = dll_outdated(game, ours)?;
     if outdated && ours.is_none() {
@@ -329,6 +387,7 @@ pub fn set_up(game: &Path, ours: Option<&[u8]>) -> Res<()> {
         replace(&game.join("dinput8.dll"), ours.unwrap())?;
     }
     at(game, fs::create_dir_all(game.join("mods")))?;
+    split_list(&game.join("mods"))?;
     // Last, so being offline does not keep the other mods from working.
     if needs_lua(game)? { install_lua(game) } else { Ok(()) }
 }
@@ -351,7 +410,7 @@ mod tests {
             fs::write(p, data).unwrap();
         }
         fn names(&self) -> Vec<(String, bool)> {
-            list(&self.0).unwrap().into_iter().map(|m| (m.name, m.on)).collect()
+            list(&self.0, &GAMES[2]).unwrap().into_iter().map(|m| (m.name, m.on)).collect()
         }
     }
     impl Drop for Tmp {
@@ -374,7 +433,7 @@ mod tests {
         assert_eq!(t.names(), named(&[("a", true), ("B", true), ("c", false)]));
         save_order(&t.0, ["c", "B"].into_iter()).unwrap();
         assert_eq!(t.names(), named(&[("c", false), ("B", true), ("a", true)]));
-        let l = list(&t.0).unwrap();
+        let l = list(&t.0, &GAMES[2]).unwrap();
         assert_eq!((&l[2].title[..], l[2].author.as_deref(), &l[2].about[..]), ("First", Some("Me"), "Hi"));
         set_enabled(&l[0], true).unwrap();
         set_enabled(&l[1], false).unwrap();
@@ -385,13 +444,44 @@ mod tests {
         assert!(set_enabled(&l[2], false).is_err(), "must not replace another folder");
     }
 
+    #[test]
+    fn every_game_has_its_own_list() {
+        let t = Tmp::new("lists");
+        let [kh1, _, kh2, bbs, _] = &GAMES;
+        t.put("mods/a/mod.yml", "game: KH1");
+        t.put("mods/_b/kh1/x", "");
+        t.put("mods/both/kh1/x", "");
+        t.put("mods/both/kh2/x", "");
+        t.put("mods/pack/mod.yml", "isCollection: true\nassets:\n- {name: x, game: kh1}\n- {name: y, game: bbs}");
+        t.put("mods/unsaid/mod.yml", "title: Unsaid");
+        t.put("mods/same/mod.yml", "game: bbs");
+        t.put("mods/bbs/same/mod.yml", "title: Mine");
+        let mods = t.0.join("mods");
+        save_order(&mods, ["b", "a"].into_iter()).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("bbs/same", mods.join("link")).unwrap();
+        split_list(&mods).unwrap();
+        split_list(&mods).unwrap();
+        let of = |game: &Game| list(&list_dir(&mods, game.id), game).unwrap();
+        let names = |game| of(game).into_iter().map(|m| (m.name, m.on)).filter(|m| m.0 != "link").collect::<Vec<_>>();
+        assert_eq!(names(kh1), named(&[("b", false), ("a", true)]), "in the order they had");
+        assert_eq!(names(kh2), named(&[("both", true), ("pack", true), ("same", true), ("unsaid", true)]));
+        assert_eq!(of(bbs)[0].title, "Mine", "nothing is replaced");
+        #[cfg(unix)]
+        assert!(mods.join("link/mod.yml").is_file());
+
+        let about = |name: &str| of(kh2).into_iter().find(|m| m.name == name).unwrap().about;
+        assert_eq!(about("pack"), "Does nothing for Kingdom Hearts II: it's a mod for Kingdom Hearts and Birth by Sleep");
+        assert!(about("both").is_empty() && about("unsaid").is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn removing_a_linked_mod_keeps_its_files() {
         let (t, real) = (Tmp::new("links"), Tmp::new("target"));
         real.put("mod.yml", "title: Linked");
         std::os::unix::fs::symlink(&real.0, t.0.join("x")).unwrap();
-        remove(&list(&t.0).unwrap()[0]).unwrap();
+        remove(&list(&t.0, &GAMES[2]).unwrap()[0]).unwrap();
         assert!(t.names().is_empty() && real.0.join("mod.yml").is_file());
     }
 
@@ -427,15 +517,19 @@ mod tests {
         let url = format!("file://{}", src.0.display());
         src.put("notes.txt", "");
         commit();
-        assert!(install_from(&t.0, &url, "a-mod").is_err());
+        assert!(install_from(&t.0, &GAMES[2], &url, "a-mod").is_err());
         assert!(t.names().is_empty() && !t.0.join(".installing").exists());
+        src.put("mod.yml", "game: Recom");
+        commit();
+        let wrong = install_from(&t.0, &GAMES[2], &url, "a-mod").unwrap_err();
+        assert!(wrong.contains("it's a mod for Re:Chain of Memories") && t.names().is_empty(), "{wrong}");
         src.put("mod.yml", "title: One");
         run(&src.0, &["-c", "protocol.file.allow=always", "submodule", "--quiet", "add", &part.0.display().to_string(), "part"]);
         commit();
         t.put("z/kh2/x", "");
-        install_from(&t.0, &url, "a-mod").unwrap();
+        install_from(&t.0, &GAMES[2], &url, "a-mod").unwrap();
         assert_eq!(t.names(), named(&[("z", true), ("a-mod", true)]), "a new mod wins");
-        assert!(install_from(&t.0, &url, "A-Mod").is_err());
+        assert!(install_from(&t.0, &GAMES[2], &url, "A-Mod").is_err());
         assert_eq!(update_all(&t.0).unwrap(), "No updates");
         src.put("mod.yml", "title: Two");
         part.put("p.txt", "2");
@@ -444,10 +538,10 @@ mod tests {
         commit();
         t.put("a-mod/mod.yml", "title: Mine");
         assert!(update_all(&t.0).is_err());
-        assert_eq!(list(&t.0).unwrap()[1].title, "Mine", "local edits are kept");
+        assert_eq!(list(&t.0, &GAMES[2]).unwrap()[1].title, "Mine", "local edits are kept");
         t.put("a-mod/mod.yml", "title: One");
         assert_eq!(update_all(&t.0).unwrap(), "Updated a-mod");
-        assert_eq!(list(&t.0).unwrap()[1].title, "Two");
+        assert_eq!(list(&t.0, &GAMES[2]).unwrap()[1].title, "Two");
         assert_eq!(fs::read(t.0.join("a-mod/part/p.txt")).unwrap(), b"2");
         assert_eq!(update_all(&t.0).unwrap(), "No updates");
     }
@@ -457,7 +551,7 @@ mod tests {
     #[ignore]
     fn installs_from_github() {
         let t = Tmp::new("github");
-        install(&t.0, "shananas/AutoBoosts").unwrap();
+        install(&t.0, &GAMES[2], "shananas/AutoBoosts").unwrap();
         let repo = git2::Repository::open(t.0.join("shananas-AutoBoosts")).unwrap();
         assert!(repo.is_shallow());
         assert_eq!(update_all(&t.0).unwrap(), "No updates");
@@ -476,14 +570,14 @@ mod tests {
         assert_eq!(update_all(&t.0).unwrap(), "Updated shananas-AutoBoosts");
         assert_eq!(git2::Repository::open(&dir).unwrap().head().unwrap().target(), newest);
         run(&["diff", "--quiet", "HEAD"]);
-        let missing = install(&t.0, "shananas/no-such-mod-here").unwrap_err();
+        let missing = install(&t.0, &GAMES[2], "shananas/no-such-mod-here").unwrap_err();
         assert!(missing.contains("does not exist"), "{missing}");
     }
 
     #[test]
     fn set_up_replaces_only_our_dll_and_parks_panacea() {
         let t = Tmp::new("setup");
-        let ours = Some(&b"keyhole.log order.txt v2"[..]);
+        let ours = Some(&b"keyhole.log Dream Drop Distance v2"[..]);
         assert!(problem(&t.0, ours).unwrap().is_some());
         assert!(set_up(&t.0, None).is_err());
         t.put("dinput8.dll", "someone else's");

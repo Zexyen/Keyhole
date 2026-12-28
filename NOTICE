@@ -8,6 +8,8 @@ licenses/OpenKH.txt. They were rewritten in Rust and changed:
 
 - src/hook.rs and src/plugins.rs: running plugins and LuaBackend, from OpenKh.Research.Panacea
 - src/pkg.rs and src/sbox.in: decrypting the archives, from OpenKh.Egs
+- src/overlay.rs: where HD assets go in KH1, Re:Chain of Memories and Dream Drop Distance, from
+  OpenKh.Research.Panacea
 - src/recipe/: the mod.yml methods and the names, codes and layouts of the game's data, from
   OpenKh.Patcher, OpenKh.Kh2, OpenKh.Kh1, OpenKh.Bbs and OpenKh.Command.Bdxio. japanese.txt holds the
   character tables of OpenKh.Kh2

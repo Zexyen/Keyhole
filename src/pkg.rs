@@ -1,4 +1,5 @@
 //! Reads single files out of the game's .hed/.pkg archives. Never writes to them.
+use crate::games::GAMES;
 use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -82,8 +83,14 @@ pub struct Original {
 
 fn inflate(d: &[u8], size: usize) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(d).take(size as u64 + 1).read_to_end(&mut out)?;
-    if out.len() == size { Ok(out) } else { Err(bad("inflated size mismatch")) }
+    // KH1 pads some assets to 16 bytes before it packs them.
+    let padded = align16(size);
+    flate2::read::ZlibDecoder::new(d).take(padded as u64 + 1).read_to_end(&mut out)?;
+    if !(size..=padded).contains(&out.len()) {
+        return Err(bad("inflated size mismatch"));
+    }
+    out.truncate(size);
+    Ok(out)
 }
 
 /// Parses one entry, laid out as header, asset table, data, assets.
@@ -169,8 +176,19 @@ pub fn write_entry(o: &Original) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// KH1's exe has the list as pairs of 16-bit numbers. Its first four are how to find it.
+fn ps2_sizes(exe: &[u8]) -> Vec<[i32; 2]> {
+    let start: Vec<u8> = [128u16, 128, 128, 256, 64, 128, 64, 256].iter().flat_map(|n| n.to_le_bytes()).collect();
+    let list = exe.windows(start.len()).position(|w| w == start).and_then(|at| exe.get(at..at + 240 * 4));
+    let pair = |p: &[u8]| [0, 2].map(|i| u16::from_le_bytes([p[i], p[i + 1]]) as i32);
+    list.map_or(vec![], |l| l.chunks_exact(4).map(pair).collect())
+}
+
 /// Every file in one game's archives, first archive wins, the same way the game searches.
 pub struct Archives {
+    pub game: String,
+    /// Height and width of every PS2 texture size KH1 has a number for. Empty for the other games.
+    pub sizes: Vec<[i32; 2]>,
     pkgs: Vec<PathBuf>,
     index: HashMap<Hash, (usize, u64)>,
 }
@@ -193,7 +211,8 @@ impl Archives {
                 index.entry(e[..16].try_into().unwrap()).or_insert((i, off));
             }
         }
-        Ok(Self { pkgs: heds.iter().map(|h| h.with_extension("pkg")).collect(), index })
+        let sizes = if game == "kh1" { ps2_sizes(&fs::read(dt.join("../..").join(GAMES[0].exe)).unwrap_or_default()) } else { vec![] };
+        Ok(Self { game: game.into(), sizes, pkgs: heds.iter().map(|h| h.with_extension("pkg")).collect(), index })
     }
     pub fn len(&self) -> usize {
         self.index.len()

@@ -1,6 +1,6 @@
 # How Keyhole works
 
-Keyhole mods Kingdom Hearts II on PC while the game's archives stay exactly as they were installed. This page
+Keyhole mods the Kingdom Hearts games on PC while the game's archives stay exactly as they were installed. This page
 explains what happens between the game asking for a file and getting a modded one, and how that differs from
 [OpenKH](https://github.com/OpenKH/OpenKh).
 
@@ -75,6 +75,11 @@ be merged, the higher mod wins. Code: [`src/bar.rs`](../src/bar.rs)
 longer. Keyhole looks for the original texture's pixels in the modded file and moves the link there. If the
 mod changed those pixels and has no HD version, the old HD texture is dropped so it doesn't cover the mod's.
 
+That's how it works for KH2 and Birth by Sleep. KH1, Re:Chain of Memories and Dream Drop Distance go by the asset's
+name, so Keyhole does what Panacea does there: a mod's asset replaces the one with the same name or is added, and the
+others stay. KH1 also stores the size of the PS2 texture with each image. Keyhole looks it up in a list in the game's
+exe when a mod's image no longer fits the size the game has for it.
+
 ### When something goes wrong
 
 A recipe that fails is skipped. If a file can't be built, the game gets the original. Both are written to
@@ -118,7 +123,9 @@ haven't been measured.
 
 OpenKH does a lot that Keyhole doesn't:
 
-- The PS2 versions. Keyhole knows the recipes for KH1 and Birth by Sleep, but it's only been used with KH2.
+- The PS2 versions.
+- Its support for the other games is used by people. Keyhole's has only been tried in the game with KH2, the README
+  [says how far the others are](../README.md#keyhole).
 - Its `mod.yml` recipes are what mods are made and tested with. Keyhole has all of the methods and lists, but some have never been tried in the game. The README [says which](../README.md#openkh-mods).
 - Optional parts of mod collections, and presets for your mod list.
 - Custom music in formats the game can't play itself.

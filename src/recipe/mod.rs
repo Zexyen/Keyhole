@@ -10,6 +10,7 @@ mod table;
 mod yaml;
 
 use crate::bar::{self, Entry};
+use crate::games::{GAMES, Game};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -76,10 +77,13 @@ fn is(node: &Yaml, key: &str, value: &str) -> bool {
     node[key].as_str().is_some_and(|v| v.eq_ignore_ascii_case(value))
 }
 
-/// Title, author and description, for showing to people.
-pub fn about(file: &Path) -> Res<[Option<String>; 3]> {
+/// Title, author and description, for showing to people, and the games it says it's for. Many mods don't say.
+pub fn about(file: &Path) -> Res<([Option<String>; 3], Vec<&'static Game>)> {
     let root = load(file)?;
-    Ok(["title", "originalAuthor", "description"].map(|k| scalar(&root[k])))
+    let collection = root["isCollection"].as_bool() == Some(true);
+    let parts = root["assets"].as_vec().filter(|_| collection).map_or(&[][..], |v| v);
+    let named = |g: &&Game| !collection && is(&root, "game", g.id) || parts.iter().any(|a| is(a, "game", g.id));
+    Ok((["title", "originalAuthor", "description"].map(|k| scalar(&root[k])), GAMES.iter().filter(named).collect()))
 }
 
 /// Every (game path, change) in a mod.yml, in order.
@@ -87,9 +91,8 @@ pub fn read(file: &Path, game: &str, log: &dyn Fn(&str)) -> Res<Vec<(String, Cha
     let dir = file.parent().unwrap();
     let root = load(file)?;
     let other_game = |node: &Yaml| !node["game"].is_badvalue() && !is(node, "game", game);
-    // A collection says which game each asset is for. Without either, recipes are KH2's.
-    let named = !root["game"].is_badvalue() || root["isCollection"].as_bool() == Some(true);
-    if other_game(&root) && root["isCollection"].as_bool() != Some(true) || !named && game != "kh2" {
+    // A collection says which game each asset is for. Without either, it's for the game whose list it's in.
+    if other_game(&root) && root["isCollection"].as_bool() != Some(true) {
         return Ok(vec![]);
     }
     let mut out = Vec::new();
