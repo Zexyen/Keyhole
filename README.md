@@ -75,6 +75,9 @@ is in a separate Steam release, so it has its own game folder and needs its own 
 - Mods for only KH1, Re:CoM or Birth by Sleep used to be in the same list as KH2's. "Set up" moves them to their own.
   It leaves mods for several games in KH2's list, so install those again for each other game.
 - Turning a mod off puts a `_` in front of its folder name.
+- "Presets" saves the mods that are on, with their order, under a name. Loading a preset turns every other mod off and
+  puts them below the preset's mods. Each game has its own presets, in `presets.txt` next to the mods. A preset
+  doesn't contain the mods themselves, so it can't bring back one you removed.
 
 "Play" starts the selected game with your mods, without the collection's launcher. On Linux it uses the Proton
 version and prefix the game last used in Steam, so start it from Steam once before. Steam has to be running, and it only
