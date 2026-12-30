@@ -120,8 +120,8 @@ struct Manager {
     small: Option<bool>,
     /// Where a controller enters the list, while the list is showing.
     entry: Option<Id>,
-    /// The focus is on a mod.
-    in_list: bool,
+    /// The controls of the mod the focus is on, from left to right.
+    row: Option<[Id; 5]>,
     /// A controller has been used, so its buttons are worth explaining.
     pad_used: bool,
     /// Select was pressed on the controller this frame.
@@ -155,7 +155,7 @@ impl Manager {
             icons: Icons::new(),
             small: None,
             entry: None,
-            in_list: false,
+            row: None,
             pressed: false,
             step: None,
             follow: false,
@@ -476,9 +476,10 @@ impl Manager {
                         if i == selected {
                             self.entry = Some(title.id);
                         }
-                        for r in [&remove, &down, &up, &check, &title] {
+                        let row = [&check, &title, &up, &down, &remove];
+                        for r in row {
                             if r.has_focus() {
-                                self.in_list = true;
+                                self.row = Some(row.map(|r| r.id));
                             }
                             if r.clicked() || r.has_focus() {
                                 self.selected = m.name.clone();
@@ -592,12 +593,21 @@ impl eframe::App for Manager {
         let step = self.step.take();
         if let Some(d) = step {
             // Not sent as arrow keys, because a text field would keep those for its cursor.
-            let focused = ui.memory(|m| m.focused()).is_some();
+            let focused = ui.memory(|m| m.focused());
             // Everything in a row is equally far below the wide text field, so say where to go.
-            let enter = !focused || !self.in_list && d == FocusDirection::Down && self.problem == Ok(None);
-            match self.entry {
-                Some(id) if enter && self.removing.is_none() => ui.memory_mut(|m| m.request_focus(id)),
-                _ => ui.memory_mut(|m| m.move_focus(if focused { d } else { FocusDirection::Next })),
+            let enter = focused.is_none() || self.row.is_none() && d == FocusDirection::Down && self.problem == Ok(None);
+            // A title is so wide that egui finds the buttons above the list closer than the ones beside it.
+            let beside = self.row.and_then(|row| {
+                let at = row.iter().position(|id| Some(*id) == focused)?;
+                match d {
+                    FocusDirection::Left => Some(row[at.saturating_sub(1)]),
+                    FocusDirection::Right => Some(row[(at + 1).min(row.len() - 1)]),
+                    _ => None,
+                }
+            });
+            match beside.or(self.entry.filter(|_| enter && self.removing.is_none())) {
+                Some(id) => ui.memory_mut(|m| m.request_focus(id)),
+                None => ui.memory_mut(|m| m.move_focus(if focused.is_some() { d } else { FocusDirection::Next })),
             }
         }
         if let Some(job) = &self.job {
@@ -650,7 +660,7 @@ impl eframe::App for Manager {
             });
         });
         self.entry = None;
-        self.in_list = false;
+        self.row = None;
         // On a small screen there is no room for the settings and the mods.
         let show = self.ready() && !self.settings;
         self.icons.update(ui.ctx(), &self.mods);
@@ -745,6 +755,10 @@ mod tests {
             fs::write(game.join(g.exe), "").unwrap();
         }
         fs::write(game.join("dinput8.dll"), "keyhole.log Dream Drop Distance").unwrap();
+        // One test has the launch option above the list and the other doesn't, as that moves everything.
+        if name == "pc" {
+            fs::write(game.join("keyhole.log"), "").unwrap();
+        }
         let (pad, rx) = channel();
         let ctx = egui::Context::default();
         let mut t = Rig { ctx, app: Manager::new(&GAMES[2], [game.display().to_string(), String::new()], None, rx), pad, screen };
