@@ -1879,7 +1879,7 @@ dependencies = [
 
 [[package]]
 name = "keyhole"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "flate2",
  "md-5",
@@ -1889,7 +1889,7 @@ dependencies = [
 
 [[package]]
 name = "keyhole-manager"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "eframe",
  "flate2",

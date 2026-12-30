@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod icons;
+mod kde;
 mod mods;
 mod pad;
 mod play;
@@ -7,7 +8,7 @@ mod update;
 
 use dinput8::games::{GAMES, Game};
 use dinput8::overlay::list_dir;
-use eframe::egui::{self, Align, Button, Color32, FocusDirection, Id, Key, Layout, Response, RichText, ScrollArea, Stroke, TextEdit, vec2};
+use eframe::egui::{self, Align, Button, Color32, FocusDirection, Id, Key, Layout, Response, RichText, ScrollArea, Stroke, StrokeKind, TextEdit, Theme, ThemePreference, Visuals, vec2};
 use icons::Icons;
 use mods::{Mod, RELEASES, is_game, release};
 use pad::Pad;
@@ -22,6 +23,8 @@ const LAUNCH: &str = r#"WINEDLLOVERRIDES="dinput8=n,b" %command%"#;
 const SMALL: f32 = 800.0;
 /// Icon size in the PC layout's list.
 const ICON: f32 = 40.0;
+/// The focused control has to stand out from across a room.
+const FOCUS: f32 = 3.0;
 
 fn main() -> eframe::Result {
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../appimage/keyhole.png")).expect("the icon is a PNG");
@@ -42,7 +45,7 @@ fn small_screen(ctx: &egui::Context, raw: &egui::RawInput) -> bool {
     raw.viewport().monitor_size.or(window).is_none_or(|s| (s.min_elem() * ctx.pixels_per_point()).round() <= SMALL)
 }
 
-fn style(s: &mut egui::Style, small: bool) {
+fn style(s: &mut egui::Style, small: bool, visuals: Visuals) {
     let base = egui::Style::default();
     (s.text_styles, s.spacing) = (base.text_styles, base.spacing);
     // Big enough for a finger, or just comfortable for a mouse.
@@ -53,10 +56,19 @@ fn style(s: &mut egui::Style, small: bool) {
     s.spacing.item_spacing = vec2(8.0, 6.0);
     s.spacing.icon_width = check;
     s.spacing.icon_width_inner = check * 0.65;
-    // The focused control has to stand out from across a room.
-    let focus = Stroke::new(3.0, if s.visuals.dark_mode { Color32::from_rgb(90, 170, 255) } else { Color32::from_rgb(0, 90, 200) });
-    s.visuals.widgets.active.bg_stroke = focus;
-    s.visuals.selection.stroke = focus;
+    s.visuals = visuals;
+}
+
+fn plain(theme: Theme) -> Visuals {
+    let mut v = theme.default_visuals();
+    let focus = Stroke::new(FOCUS, if v.dark_mode { Color32::from_rgb(90, 170, 255) } else { Color32::from_rgb(0, 90, 200) });
+    v.widgets.active.bg_stroke = focus;
+    v.selection.stroke = focus;
+    if !v.dark_mode {
+        // A text field is white on almost white, so it needs an outline.
+        v.widgets.inactive.bg_stroke = v.widgets.noninteractive.bg_stroke;
+    }
+    v
 }
 
 /// A full-width line that is only as tall as it has to be.
@@ -64,8 +76,15 @@ fn row(ui: &mut egui::Ui, height: f32, layout: Layout, add: impl FnOnce(&mut egu
     ui.allocate_ui_with_layout(vec2(ui.available_width(), height), layout.with_main_wrap(false), add);
 }
 
-fn field<'a>(height: f32, text: &'a mut String, hint: &str) -> TextEdit<'a> {
-    TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY).min_size(vec2(0.0, height)).align(egui::Align2::LEFT_CENTER)
+fn field(ui: &mut egui::Ui, height: f32, text: &mut String, hint: &str) -> Response {
+    let edit = TextEdit::singleline(text).hint_text(hint).desired_width(f32::INFINITY).min_size(vec2(0.0, height));
+    let field = ui.add(edit.align(egui::Align2::LEFT_CENTER));
+    if field.has_focus() {
+        // egui outlines it in the color of selected text, which doesn't stand out in a KDE color scheme.
+        let focus = ui.visuals().widgets.active;
+        ui.painter().rect_stroke(field.rect, focus.corner_radius, focus.bg_stroke, StrokeKind::Inside);
+    }
+    field
 }
 
 fn launch_option(ui: &mut egui::Ui) {
@@ -118,6 +137,8 @@ struct Manager {
     icons: Icons,
     /// The layout in use, touch or PC.
     small: Option<bool>,
+    /// What the colors were last picked for: the layout, whether the window has the focus, and the theme setting.
+    look: Option<(bool, bool, ThemePreference)>,
     /// Where a controller enters the list, while the list is showing.
     entry: Option<Id>,
     /// The controls of the mod the focus is on, from left to right.
@@ -154,6 +175,7 @@ impl Manager {
             selected: String::new(),
             icons: Icons::new(),
             small: None,
+            look: None,
             entry: None,
             row: None,
             pressed: false,
@@ -334,7 +356,7 @@ impl Manager {
                 self.start(ui.ctx(), move || mods::update_all(&folder));
             }
             let install = ui.button("Install").clicked();
-            let field = ui.add(field(height, &mut self.repo, "Add a mod: author/repository on GitHub"));
+            let field = field(ui, height, &mut self.repo, "Add a mod: author/repository on GitHub");
             self.keyboard(&field);
             if install || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                 let (folder, game, repo) = (self.mods_folder(), self.game, std::mem::take(&mut self.repo));
@@ -352,13 +374,23 @@ impl Manager {
                 if ui.add_enabled(self.picking.is_none(), Button::new("Browse...")).clicked() {
                     self.pick_folder(ui.ctx());
                 }
-                let field = ui.add(field(height, &mut self.folders[release(self.game)], "")).labelled_by(label.id);
+                let field = field(ui, height, &mut self.folders[release(self.game)], "").labelled_by(label.id);
                 self.keyboard(&field);
                 if field.changed() {
                     self.icons = Icons::new();
                     self.refresh();
                 }
             });
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Theme");
+            let mut theme = ui.ctx().options(|o| o.theme_preference);
+            for (choice, name) in [(ThemePreference::System, "System"), (ThemePreference::Light, "Light"), (ThemePreference::Dark, "Dark")] {
+                if ui.selectable_value(&mut theme, choice, name).changed() {
+                    ui.ctx().set_theme(choice);
+                    ui.ctx().request_repaint();
+                }
+            }
         });
         if !ready {
             return;
@@ -539,9 +571,17 @@ impl Manager {
 impl eframe::App for Manager {
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         let small = small_screen(ctx, raw);
-        if self.small != Some(small) {
-            self.small = Some(small);
-            ctx.all_styles_mut(|s| style(s, small));
+        self.small = Some(small);
+        let theme = ctx.options(|o| o.theme_preference);
+        // shortcut: a new KDE color scheme shows up when the window gains or loses the focus, watch the file if that's too late.
+        let look = Some((small, raw.focused, theme));
+        if self.look != look {
+            self.look = look;
+            let kde = if cfg!(target_os = "linux") && theme == ThemePreference::System { kde::visuals() } else { None };
+            for theme in [Theme::Dark, Theme::Light] {
+                let visuals = kde.clone().unwrap_or_else(|| plain(theme));
+                ctx.style_mut_of(theme, |s| style(s, small, visuals));
+            }
         }
         // Arrow keys move the same way the D-pad does, except inside a text field.
         if !ctx.text_edit_focused() {
@@ -814,6 +854,11 @@ mod tests {
         t.frame();
 
         t.app.settings = true;
+        for theme in [Theme::Light, Theme::Dark] {
+            t.ctx.set_theme(theme);
+            t.frame();
+            assert_eq!(t.ctx.global_style().visuals, plain(theme), "a chosen theme wins over KDE's colors");
+        }
         t.press(Pad::Back);
         assert!(!t.app.settings);
 
