@@ -10,7 +10,7 @@ use dinput8::games::{GAMES, Game};
 use dinput8::overlay::list_dir;
 use eframe::egui::{self, Align, Button, Color32, FocusDirection, Id, Key, Layout, Response, RichText, ScrollArea, Stroke, StrokeKind, TextEdit, Theme, ThemePreference, Visuals, vec2};
 use icons::Icons;
-use mods::{Mod, RELEASES, is_game, release};
+use mods::{Mod, Preset, RELEASES, is_game, release};
 use pad::Pad;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -106,6 +106,14 @@ fn background<T: Send + 'static>(ctx: &egui::Context, work: impl FnOnce() -> T +
     rx
 }
 
+/// What a yes deletes.
+enum Remove {
+    /// Its place in the list.
+    Mod(usize),
+    /// Its name.
+    Preset(String),
+}
+
 struct Manager {
     /// The game whose mods are showing.
     game: &'static Game,
@@ -126,11 +134,16 @@ struct Manager {
     newer: Option<Receiver<Option<String>>>,
     /// The folder dialog that is open, and which release it's for. It sends nothing when cancelled.
     picking: Option<(usize, Receiver<PathBuf>)>,
-    /// The mod waiting for a yes or no, and the button that asked.
-    removing: Option<(usize, Id)>,
+    /// What is waiting for a yes or no, and the button that asked.
+    removing: Option<(Remove, Id)>,
     /// Gets the focus back once the question is gone.
     refocus: Option<Id>,
     settings: bool,
+    /// The presets are showing instead of the mods.
+    choosing: bool,
+    presets: Vec<Preset>,
+    /// The name typed for a preset.
+    preset: String,
     pad: Receiver<Pad>,
     /// Name of the mod the details are about.
     selected: String,
@@ -170,6 +183,9 @@ impl Manager {
             removing: None,
             refocus: None,
             settings: false,
+            choosing: false,
+            presets: vec![],
+            preset: String::new(),
             pad,
             pad_used: false,
             selected: String::new(),
@@ -224,10 +240,15 @@ impl Manager {
 
     fn refresh(&mut self) {
         self.mods.clear();
+        self.presets.clear();
         if self.ready() {
             self.problem = mods::problem(&self.folder(), self.dll.as_deref());
             match mods::list(&self.mods_folder(), self.game) {
                 Ok(l) => self.mods = l,
+                Err(e) => self.message = Err(e),
+            }
+            match mods::presets(&self.mods_folder()) {
+                Ok(p) => self.presets = p,
                 Err(e) => self.message = Err(e),
             }
         }
@@ -334,6 +355,7 @@ impl Manager {
                 let now = game.id == self.game.id;
                 if ui.add(Button::selectable(now, game.title)).clicked() && !now {
                     self.game = game;
+                    self.preset.clear();
                     self.reload();
                 }
             }
@@ -349,7 +371,12 @@ impl Manager {
                     Err(e) => self.message = Err(e),
                 }
             }
-            ui.toggle_value(&mut self.settings, "Settings");
+            if ui.toggle_value(&mut self.settings, "Settings").changed() {
+                self.choosing = false;
+            }
+            if ui.toggle_value(&mut self.choosing, "Presets").changed() {
+                self.settings = false;
+            }
             if ui.add_enabled(!self.mods.is_empty(), Button::new("Update all")).clicked() {
                 let folder = self.mods_folder();
                 self.message = Ok("Looking for updates...".into());
@@ -464,7 +491,7 @@ impl Manager {
                     row(ui, height, Layout::right_to_left(Align::Center), |ui| {
                         let remove = ui.button("Remove");
                         if remove.clicked() {
-                            self.removing = Some((i, remove.id));
+                            self.removing = Some((Remove::Mod(i), remove.id));
                         }
                         // Dimmed instead of disabled at the ends, or a controller would skip to another row's button.
                         let arrow = |ui: &mut egui::Ui, text: &str, works: bool| {
@@ -538,16 +565,68 @@ impl Manager {
         }
     }
 
+    fn presets(&mut self, ui: &mut egui::Ui) {
+        let height = ui.spacing().interact_size.y;
+        ui.weak("A preset remembers which mods are on, and their order. Loading one turns every other mod off.");
+        row(ui, height, Layout::right_to_left(Align::Center), |ui| {
+            let known = self.presets.iter().any(|p| p.name == self.preset.trim());
+            let save = ui.button(if known { "Replace" } else { "Save" }).clicked();
+            let field = field(ui, height, &mut self.preset, "Name for the mods that are on now");
+            self.keyboard(&field);
+            if save || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let r = mods::save_preset(&self.mods_folder(), &self.preset, &self.mods);
+                self.done(r.map(|()| format!("Saved {}", self.preset.trim())));
+            }
+        });
+        let mut load = None;
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            for (i, p) in self.presets.iter().enumerate() {
+                ui.scope_builder(egui::UiBuilder::new().scope_id(Id::unique(("preset", &p.name))), |ui| {
+                    row(ui, height, Layout::right_to_left(Align::Center), |ui| {
+                        let remove = ui.button("Remove");
+                        if remove.clicked() {
+                            self.removing = Some((Remove::Preset(p.name.clone()), remove.id));
+                        }
+                        let open = ui.button("Load");
+                        if open.clicked() {
+                            load = Some(i);
+                        }
+                        for r in [&remove, &open] {
+                            if r.gained_focus() {
+                                r.scroll_to_me(None);
+                            }
+                        }
+                        let count = p.mods.len();
+                        ui.weak(if count == 1 { "1 mod".into() } else { format!("{count} mods") });
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(egui::Label::new(&p.name).truncate()));
+                    });
+                });
+            }
+        });
+        if let Some(i) = load {
+            let r = mods::load_preset(&self.mods_folder(), &self.presets[i], &self.mods);
+            // Ready to be replaced after a change to its mods.
+            self.preset = self.presets[i].name.clone();
+            self.choosing = false;
+            self.icons = Icons::new();
+            self.done(r);
+        }
+    }
+
     fn confirm_removal(&mut self, ui: &mut egui::Ui) {
-        let Some((i, asked)) = self.removing else { return };
-        let Some(m) = self.mods.get(i) else { return };
+        let Some((what, asked)) = &self.removing else { return };
+        let asked = *asked;
+        let (name, warning) = match what {
+            Remove::Mod(i) => {
+                let Some(m) = self.mods.get(*i) else { return };
+                let link = "It is a link, so the folder it points at stays.";
+                (&m.title, if m.dir.is_symlink() { link } else { "Its folder and everything in it will be deleted." })
+            }
+            Remove::Preset(name) => (name, "The mods in it stay installed."),
+        };
         let answer = egui::Modal::new(egui::Id::unique("remove")).show(ui.ctx(), |ui| {
-            ui.heading(format!("Remove {}?", m.title));
-            ui.label(if m.dir.is_symlink() {
-                "It is a link, so the folder it points at stays."
-            } else {
-                "Its folder and everything in it will be deleted."
-            });
+            ui.heading(format!("Remove {name}?"));
+            ui.label(warning);
             ui.horizontal(|ui| {
                 let (yes, no) = (ui.button("Remove"), ui.button("Cancel"));
                 if !yes.has_focus() && !no.has_focus() {
@@ -558,8 +637,12 @@ impl Manager {
             .inner
         });
         if answer.inner == Some(true) {
-            let r = mods::remove(m).map(|()| format!("Removed {}", m.title));
-            self.done(r);
+            let r = match what {
+                Remove::Mod(i) => mods::remove(&self.mods[*i]),
+                Remove::Preset(name) => mods::delete_preset(&self.mods_folder(), name),
+            };
+            let removed = format!("Removed {name}");
+            self.done(r.map(|()| removed));
         }
         if answer.inner.is_some() || answer.should_close() {
             self.removing = None;
@@ -612,7 +695,7 @@ impl eframe::App for Manager {
                 Pad::Back if self.removing.is_some() => Key::Escape,
                 // Escape would also drop the focus.
                 Pad::Back => {
-                    self.settings = false;
+                    (self.settings, self.choosing) = (false, false);
                     continue;
                 }
             };
@@ -705,13 +788,13 @@ impl eframe::App for Manager {
         // On a small screen there is no room for the settings and the mods.
         let show = self.ready() && !self.settings;
         self.icons.update(ui.ctx(), &self.mods);
-        if show && !self.mods.is_empty() {
+        if show && !self.choosing && !self.mods.is_empty() {
             let width = ui.available_width() * 0.4;
             egui::Panel::right("details").resizable(false).exact_size(width).show(ui, |ui| self.details(ui));
         }
         egui::CentralPanel::default().show(ui, |ui| {
             if show {
-                ui.add_enabled_ui(idle, |ui| self.list(ui));
+                ui.add_enabled_ui(idle, |ui| if self.choosing { self.presets(ui) } else { self.list(ui) });
             }
         });
         self.confirm_removal(ui);
@@ -899,6 +982,21 @@ mod tests {
         t.press(Pad::Move(FocusDirection::Left));
         t.press(Pad::Select);
         assert_eq!(t.app.mods.len(), 29);
+
+        // Presets are loaded and removed without a mouse too.
+        mods::save_preset(&t.app.mods_folder(), "Pack", &t.app.mods[..3]).unwrap();
+        t.app.reload();
+        t.app.choosing = true;
+        t.frame();
+        (0..10).for_each(|_| t.press(Pad::Move(FocusDirection::Down)));
+        (0..3).for_each(|_| t.press(Pad::Move(FocusDirection::Right)));
+        t.press(Pad::Select);
+        assert!(matches!(&t.app.removing, Some((Remove::Preset(name), _)) if name == "Pack"));
+        t.press(Pad::Back);
+        assert!(t.app.removing.is_none() && t.app.choosing);
+        t.press(Pad::Move(FocusDirection::Left));
+        t.press(Pad::Select);
+        assert!(!t.app.choosing && t.app.mods.iter().filter(|m| m.on).count() == 3);
         fs::remove_dir_all(&game).unwrap();
     }
 }

@@ -150,6 +150,75 @@ pub fn set_enabled(m: &Mod, on: bool) -> Res<()> {
     at(&m.dir, fs::rename(&m.dir, to))
 }
 
+/// The mods that were on when it was saved, in the order they apply.
+pub struct Preset {
+    pub name: String,
+    pub mods: Vec<String>,
+}
+
+/// Each preset is a line with its name, then its mods on lines that start with a tab.
+const PRESETS: &str = "presets.txt";
+
+pub fn presets(mods: &Path) -> Res<Vec<Preset>> {
+    let text = read(&mods.join(PRESETS))?.unwrap_or_default();
+    let mut presets: Vec<Preset> = vec![];
+    for line in String::from_utf8_lossy(&text).lines() {
+        match (line.strip_prefix('\t'), presets.last_mut()) {
+            (Some(m), Some(p)) => p.mods.push(m.into()),
+            (None, _) if !line.is_empty() => presets.push(Preset { name: line.into(), mods: vec![] }),
+            _ => (),
+        }
+    }
+    Ok(presets)
+}
+
+fn write_presets(mods: &Path, presets: &[Preset]) -> Res<()> {
+    // A game without mods has no folder for them yet.
+    at(mods, fs::create_dir_all(mods))?;
+    let text = |p: &Preset| format!("{}\n{}", p.name, p.mods.iter().map(|m| format!("\t{m}\n")).collect::<String>());
+    replace(&mods.join(PRESETS), presets.iter().map(text).collect::<String>().as_bytes())
+}
+
+/// Replaces the preset that already has this name.
+pub fn save_preset(mods: &Path, name: &str, list: &[Mod]) -> Res<()> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("Type a name for the preset".into());
+    }
+    let on = list.iter().filter(|m| m.on).map(|m| m.name.clone()).collect();
+    let new = Preset { name: name.into(), mods: on };
+    let mut presets = presets(mods)?;
+    match presets.iter_mut().find(|p| p.name == name) {
+        Some(p) => *p = new,
+        None => presets.push(new),
+    }
+    write_presets(mods, &presets)
+}
+
+pub fn delete_preset(mods: &Path, name: &str) -> Res<()> {
+    let mut presets = presets(mods)?;
+    presets.retain(|p| p.name != name);
+    write_presets(mods, &presets)
+}
+
+/// Turns on only the preset's mods, in its order. The rest go below them. Mods that are gone are an error, after the others are on.
+pub fn load_preset(mods: &Path, preset: &Preset, list: &[Mod]) -> Res<String> {
+    let place = |m: &Mod| preset.mods.iter().position(|n| *n == m.name);
+    let mut order: Vec<_> = list.iter().collect();
+    // None sorts first, and the last mod wins.
+    order.sort_by_key(|m| place(m));
+    save_order(mods, order.iter().map(|m| &m.name[..]))?;
+    for m in list {
+        let on = place(m).is_some();
+        if m.on != on {
+            set_enabled(m, on)?;
+        }
+    }
+    let gone: Vec<_> = preset.mods.iter().filter(|n| list.iter().all(|m| m.name != **n)).map(|n| &n[..]).collect();
+    let done = format!("Loaded {}", preset.name);
+    if gone.is_empty() { Ok(done) } else { Err(format!("{done}, but these mods are not installed: {}", gone.join(", "))) }
+}
+
 /// A linked mod only loses its link.
 pub fn remove(m: &Mod) -> Res<()> {
     at(&m.dir, fs::remove_dir_all(&m.dir))
@@ -464,6 +533,37 @@ mod tests {
         assert_eq!(loaded, [t.0.join("c"), t.0.join("a")]);
         t.put("_a/kh2/x", "");
         assert!(set_enabled(&l[2], false).is_err(), "must not replace another folder");
+    }
+
+    #[test]
+    fn presets_bring_back_mods_and_their_order() {
+        let t = Tmp::new("presets");
+        for m in ["a", "b", "_c"] {
+            t.put(&format!("{m}/kh2/x"), "");
+        }
+        let all = || list(&t.0, &GAMES[2]).unwrap();
+        let load = |i: usize| load_preset(&t.0, &presets(&t.0).unwrap()[i], &all());
+        save_preset(&t.0.join("bbs"), "Vanilla", &[]).unwrap();
+        assert!(presets(&t.0).unwrap().is_empty() && save_preset(&t.0, " ", &all()).is_err());
+        save_order(&t.0, ["b", "c", "a"].into_iter()).unwrap();
+        save_preset(&t.0, " My pack ", &all()).unwrap();
+        save_preset(&t.0, "None", &[]).unwrap();
+
+        load(1).unwrap();
+        assert!(all().iter().all(|m| !m.on));
+        save_order(&t.0, ["a", "b", "c"].into_iter()).unwrap();
+        set_enabled(&all()[2], true).unwrap();
+        t.put("later/kh2/x", "");
+        assert_eq!(load(0).unwrap(), "Loaded My pack");
+        assert_eq!(t.names(), named(&[("c", false), ("later", false), ("b", true), ("a", true)]));
+
+        remove(&all()[2]).unwrap();
+        assert!(load(0).unwrap_err().ends_with("not installed: b"));
+        assert_eq!(t.names(), named(&[("c", false), ("later", false), ("a", true)]));
+        save_preset(&t.0, "My pack", &all()).unwrap();
+        assert_eq!((presets(&t.0).unwrap().len(), load(0)), (2, Ok("Loaded My pack".into())), "the old one is replaced");
+        delete_preset(&t.0, "My pack").unwrap();
+        assert_eq!(presets(&t.0).unwrap()[0].name, "None");
     }
 
     #[test]
