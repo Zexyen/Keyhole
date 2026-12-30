@@ -2,7 +2,9 @@
 
 # Keyhole
 
-Proof of concept: mod the Kingdom Hearts games on PC without extracting them.
+Proof of concept: mod the Kingdom Hearts games on PC without extracting them. For Linux and Windows.
+
+![The mod manager with a list of Kingdom Hearts II mods, and the description of the selected one next to it](docs/images/manager.png)
 
 | Game | Name in mods | State |
 |---|---|---|
@@ -48,14 +50,22 @@ window and crash dumps.
 
 ## Mod manager
 
-On Linux, run `Keyhole-x86_64.AppImage`, which has the DLL inside. Otherwise put `keyhole-manager` and
-`dinput8.dll` in the same folder and run the manager. It looks for the games in
-your Steam libraries. If one isn't there, choose its folder.
+Download it from the [releases](https://github.com/Zexyen/Keyhole/releases):
+
+- **Linux:** make `Keyhole-x86_64.AppImage` executable and run it. The DLL is inside.
+- **Windows:** extract all of `Keyhole-x86_64-windows.zip` to a folder of its own and run `keyhole-manager.exe`. Keep
+  `dinput8.dll` next to it, as that's what "Set up" copies into the game folder. The exe isn't signed, so Windows may
+  warn about it the first time.
+
+The Windows version has only been tried in Wine so far, not on a real Windows PC.
+
+It looks for the games in your Steam libraries. If one isn't there, choose its folder.
 
 The row at the top switches between the games. Each one has its own mods, with their own order. Dream Drop Distance
 is in a separate Steam release, so it has its own game folder and needs its own "Set up".
 
-- "Set up" copies the DLL into the game folder and renames Panacea's `version.dll` to `version.dll.off`.
+- "Set up" copies the DLL into the game folder. It also turns off Panacea by adding `.off` to the name of its DLL, which
+  is `DBGHELP.dll` on Windows and `version.dll` on Linux.
 - If a mod that is on has Lua scripts, "Set up" also downloads
   [LuaBackend](https://github.com/Sirius902/LuaBackend) and configures it. An existing
   `LuaBackend.toml` is kept.
@@ -71,14 +81,17 @@ version and prefix the game last used in Steam, so start it from Steam once befo
 works with the Steam version of the game. Steam Cloud does not sync saves around "Play", only when you start the
 game from Steam.
 
-To also have mods when you start the game from Steam on Linux, paste the launch option the manager shows.
+To also have mods when you start the game from Steam on Linux, paste the launch option the manager shows. Windows
+doesn't need one.
 
-The AppImage looks for a new version when it starts. "Update Keyhole" downloads it, replaces the AppImage and
-restarts. If "Set up" shows up after that, select it to update the DLL in the game folder too. Other builds don't
-update themselves.
+The manager looks for a new version when it starts. "Update Keyhole" downloads it, replaces the AppImage, or the exe
+and `dinput8.dll` next to it on Windows, and restarts. If "Set up" shows up after that, select it to update the DLL in
+the game folder too. On Linux only the AppImage updates itself, other builds don't.
 
 On screens up to 800 lines, like the Steam Deck's, it uses larger controls for touch. Larger screens get a
 denser list with the icons in it.
+
+![The same list with larger controls, on a screen the size of the Steam Deck's](docs/images/steam-deck.png)
 
 It also works with a controller: D-pad or left stick to move, A to select, B to go back. On a Steam Deck,
 add the manager to Steam as a non-Steam game so Steam passes the controls on. Selecting a text field
@@ -86,9 +99,10 @@ opens the on-screen keyboard, or press Steam + X.
 
 ## Install by hand
 
-1. Copy `target/x86_64-pc-windows-gnu/release/dinput8.dll` next to the game's exe.
-2. Rename `version.dll` (Panacea) so it isn't loaded. Both would try to replace the same files.
-   Keyhole starts LuaBackend and plugin DLLs itself.
+1. Copy `dinput8.dll` next to the game's exe. It's in the Windows zip, or in `target/x86_64-pc-windows-gnu/release`
+   when you build it.
+2. Rename Panacea's DLL so it isn't loaded: `DBGHELP.dll` on Windows, `version.dll` on Linux. Both would try to replace
+   the same files. Keyhole starts LuaBackend and plugin DLLs itself.
 3. On Linux, use the launch option `WINEDLLOVERRIDES="dinput8=n,b" %command%`.
 
 What was loaded, merged or ignored is written to `keyhole.log` in the game folder.
@@ -145,19 +159,20 @@ recipe asks for are read from the `.pkg` when the game loads the file.
 
 ## Build and test
 
-On Linux the manager needs the libudev headers.
+On Linux the manager needs the libudev headers. The Windows version is built with MinGW, also from Linux.
 
     cargo build --release --workspace
     cargo build --release --workspace --target x86_64-pc-windows-gnu
     cargo test --workspace
-    appimage/build.sh    # target/Keyhole-x86_64.AppImage, needs Docker and appimagetool
+    appimage/build.sh    # the AppImage and the Windows zip in target, needs Docker, appimagetool and zip
     KEYHOLE_GAME=<game folder> KEYHOLE_NAMES=<file with one path per line> cargo test --release -- --ignored
 
-To release, raise the version in both `Cargo.toml` files and attach the AppImage to a GitHub release tagged `v<version>`.
-The updater compares that tag with its own version.
+To release, raise the version in both `Cargo.toml` files and attach the AppImage and the Windows zip to a GitHub
+release tagged `v<version>`. Keep their names, as the updater downloads them by name. It compares the tag with its own
+version.
 
 ## License
 
 Keyhole's own code is under the [MIT License](LICENSE). Parts are adapted from
 [OpenKH](https://github.com/OpenKH/OpenKh), which is under the [Apache License 2.0](licenses/OpenKH.txt).
-[NOTICE](NOTICE) lists them. The AppImage has the licenses of the libraries built into it in its `licenses` folder.
+[NOTICE](NOTICE) lists them. The AppImage and the Windows zip have the licenses of the libraries built into them in their `licenses` folder.
