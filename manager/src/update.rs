@@ -1,13 +1,16 @@
-//! Updates the AppImage from Keyhole's releases on GitHub.
-use crate::mods::{Res, at, download, http};
+//! Updates Keyhole from its releases on GitHub: the AppImage on Linux, the exe and its DLL on Windows.
+use crate::mods::{Res, at, download, http, replace, unzip};
 use std::fs;
 use std::path::{Path, PathBuf};
 use ureq::ResponseExt;
 
 const RELEASES: &str = "https://github.com/Zexyen/Keyhole/releases";
 
-/// The file this manager runs from. Only the AppImage is released, so other builds can't update themselves.
-pub fn appimage() -> Option<PathBuf> {
+/// The file this manager runs from. On Linux only the AppImage is released, so other builds can't update themselves.
+pub fn app() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return std::env::current_exe().ok();
+    }
     // Programs started by another AppImage, like a terminal, inherit its variables.
     let mounted = fs::canonicalize(std::env::var_os("APPDIR")?).ok()?;
     let ours = std::env::current_exe().ok()?.starts_with(mounted);
@@ -16,6 +19,10 @@ pub fn appimage() -> Option<PathBuf> {
 
 /// The version of the newest release if this one is older. Being offline is no reason to bother anyone.
 pub fn newer() -> Option<String> {
+    // The last update couldn't delete the exe it was running from.
+    if cfg!(windows) && let Some(app) = app() {
+        let _ = fs::remove_file(app.with_extension("old"));
+    }
     // Leads to the release's own page, which has the version in its address.
     let page = http().head(format!("{RELEASES}/latest")).call().ok()?;
     newer_than(env!("CARGO_PKG_VERSION"), page.get_uri().path())
@@ -28,8 +35,26 @@ fn newer_than(ours: &str, page: &str) -> Option<String> {
 }
 
 pub fn install(app: &Path, version: &str) -> Res<()> {
-    let url = format!("{RELEASES}/download/v{version}/Keyhole-x86_64.AppImage");
-    swap(app, &download(&url).map_err(|e| format!("Keyhole was not updated: {e}"))?)
+    let file = if cfg!(windows) { "Keyhole-x86_64-windows.zip" } else { "Keyhole-x86_64.AppImage" };
+    let data = download(&format!("{RELEASES}/download/v{version}/{file}")).map_err(|e| format!("Keyhole was not updated: {e}"))?;
+    if cfg!(windows) { unpack(app, &data) } else { swap(app, &data) }
+}
+
+fn unpack(app: &Path, zip: &[u8]) -> Res<()> {
+    let get = |name| {
+        let file = unzip(zip, name).ok().filter(|d| d.starts_with(b"MZ"));
+        file.ok_or(format!("Keyhole was not updated: the download has no {name}"))
+    };
+    let (dll, exe) = (get("dinput8.dll")?, get("keyhole-manager.exe")?);
+    let (new, old) = (app.with_extension("new"), app.with_extension("old"));
+    at(&new, fs::write(&new, exe))?;
+    // The DLL goes first. If the exe fails after it, this version still offers the update.
+    replace(&app.with_file_name("dinput8.dll"), &dll)?;
+    // Windows lets a running exe be renamed, but not replaced or deleted.
+    at(app, fs::rename(app, &old))?;
+    at(app, fs::rename(&new, app)).inspect_err(|_| {
+        let _ = fs::rename(&old, app);
+    })
 }
 
 /// Renamed into place, because an AppImage that is running can't be written to.
@@ -46,6 +71,7 @@ fn swap(app: &Path, data: &[u8]) -> Res<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn only_newer_releases_count() {
@@ -55,6 +81,42 @@ mod tests {
             assert_eq!(page(v), None, "{v}");
         }
         assert_eq!(newer_than("0.9.1", "/Zexyen/Keyhole/releases"), None, "no release yet");
+    }
+
+    #[test]
+    fn a_windows_update_replaces_the_exe_and_its_dll() {
+        let zip = |files: &[(&str, &str)]| {
+            let mut out = Vec::new();
+            for (name, data) in files {
+                let mut deflated = flate2::write::DeflateEncoder::new(Vec::new(), Default::default());
+                deflated.write_all(data.as_bytes()).unwrap();
+                let deflated = deflated.finish().unwrap();
+                out.extend(*b"PK\x03\x04");
+                out.extend([0; 14]);
+                out.extend((deflated.len() as u32).to_le_bytes());
+                out.extend([0; 4]);
+                out.extend((name.len() as u32).to_le_bytes());
+                out.extend(name.bytes().chain(deflated));
+            }
+            out
+        };
+        let dir = std::env::temp_dir().join(format!("keyhole-unpack-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        // The exe keeps the name the person gave it.
+        let (app, dll) = (dir.join("My Keyhole.exe"), dir.join("dinput8.dll"));
+        fs::write(&app, "old").unwrap();
+        let good = zip(&[("LICENSE", "text"), ("dinput8.dll", "MZ dll"), ("keyhole-manager.exe", "MZ exe")]);
+        let bad = [b"<html>not found</html>".to_vec(), zip(&[("dinput8.dll", "MZ dll")]), good[..good.len() - 4].to_vec()];
+        for bad in bad {
+            assert!(unpack(&app, &bad).is_err());
+            assert!(fs::read(&app).unwrap() == b"old" && !dll.exists());
+        }
+        // Twice, as the exe of the first update is still there for the second.
+        for _ in 0..2 {
+            unpack(&app, &good).unwrap();
+            assert!(fs::read(&app).unwrap() == b"MZ exe" && fs::read(&dll).unwrap() == b"MZ dll");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(unix)]

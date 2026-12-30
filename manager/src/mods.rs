@@ -24,7 +24,7 @@ pub fn at<T>(path: &Path, r: io::Result<T>) -> Res<T> {
 }
 
 /// A crash halfway leaves the old file in place.
-fn replace(path: &Path, data: &[u8]) -> Res<()> {
+pub fn replace(path: &Path, data: &[u8]) -> Res<()> {
     let new = path.with_extension("new");
     at(&new, fs::write(&new, data))?;
     at(path, fs::rename(&new, path))
@@ -59,15 +59,30 @@ pub fn is_game(dir: &Path, game: &Game) -> bool {
     dir.join("Image/dt").is_dir() && dir.join(game.exe).is_file()
 }
 
+#[cfg(not(windows))]
+fn steam_folders() -> [PathBuf; 2] {
+    let home = std::env::home_dir().unwrap_or_default();
+    [".local/share/Steam", ".var/app/com.valvesoftware.Steam/.local/share/Steam"].map(|s| home.join(s))
+}
+
+/// Steam can be on any drive, but it writes down where it is each time it runs.
+#[cfg(windows)]
+fn steam_folders() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    use windows_sys::w;
+    let mut path = [0u16; 1024];
+    let mut size = size_of_val(&path) as u32;
+    let (key, name) = (w!("Software\\Valve\\Steam"), w!("SteamPath"));
+    let kind = std::ptr::null_mut();
+    let error = unsafe { RegGetValueW(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ, kind, path.as_mut_ptr().cast(), &mut size) };
+    // The size is in bytes, with the zero at the end.
+    (error == 0).then(|| std::ffi::OsString::from_wide(&path[..(size as usize / 2).saturating_sub(1)]).into())
+}
+
 /// Every Steam on this computer, with its libraries.
 pub fn steam() -> impl Iterator<Item = (PathBuf, Vec<PathBuf>)> {
-    let home = std::env::home_dir().unwrap_or_default();
-    let steam = [
-        home.join(".local/share/Steam"),
-        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-        "C:/Program Files (x86)/Steam".into(),
-    ];
-    steam.into_iter().filter_map(|s| {
+    steam_folders().into_iter().filter_map(|s| {
         let list = fs::read_to_string(s.join("steamapps/libraryfolders.vdf")).ok()?;
         Some((s, values(&list, "path").map(PathBuf::from).collect()))
     })
@@ -76,7 +91,8 @@ pub fn steam() -> impl Iterator<Item = (PathBuf, Vec<PathBuf>)> {
 /// Looks through the Steam libraries, so nobody has to browse for the folder with a controller.
 pub fn find_game(game: &Game) -> Option<PathBuf> {
     let libraries = steam().flat_map(|(_, l)| l);
-    libraries.map(|l| l.join("steamapps/common").join(RELEASES[release(game)].folder)).find(|d| is_game(d, game))
+    // Joined one by one, so Windows shows it with the same slashes all the way.
+    libraries.map(|l| l.join("steamapps").join("common").join(RELEASES[release(game)].folder)).find(|d| is_game(d, game))
 }
 
 /// Lines in Steam's files look like `"path"  "D:\\Games"`.
@@ -252,8 +268,14 @@ fn has(data: &[u8], text: &str) -> bool {
     data.windows(text.len()).any(|w| w == text.as_bytes())
 }
 
-fn active_panacea(game: &Path) -> Res<bool> {
-    Ok(read(&game.join("version.dll"))?.is_some_and(|d| has(&d, "Panacea")))
+/// The file Panacea is loaded from. OpenKH installs it under the first name on Windows and the second on Linux.
+fn active_panacea(game: &Path) -> Res<Option<&'static str>> {
+    for name in ["DBGHELP.dll", "version.dll"] {
+        if read(&game.join(name))?.is_some_and(|d| has(&d, "Panacea")) {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 /// Whether the game folder's own Keyhole has to be replaced. Fails if the DLL there is something else.
@@ -278,8 +300,8 @@ fn needs_lua(game: &Path) -> Res<bool> {
     Ok(missing && mods.is_dir() && at(&mods, plugins::has_scripts(&mods))?)
 }
 
-/// One file of the release, whose zip has no surprises because its hash is known.
-fn unzip(zip: &[u8], name: &str) -> Res<Vec<u8>> {
+/// The first file whose name starts with `name`. Only for the zips Keyhole downloads, which are all deflated.
+pub fn unzip(zip: &[u8], name: &str) -> Res<Vec<u8>> {
     let mut at = 0;
     while let Some(h) = zip.get(at..at + 30).filter(|h| h.starts_with(b"PK\x03\x04")) {
         let int = |o: usize, n: usize| h[o..o + n].iter().rev().fold(0, |v, b| v << 8 | *b as usize);
@@ -287,7 +309,7 @@ fn unzip(zip: &[u8], name: &str) -> Res<Vec<u8>> {
         let data = names + int(26, 2) + int(28, 2);
         if zip[names..].starts_with(name.as_bytes()) {
             let mut out = Vec::new();
-            let read = flate2::read::DeflateDecoder::new(&zip[data..data + size]).read_to_end(&mut out);
+            let read = flate2::read::DeflateDecoder::new(zip.get(data..data + size).unwrap_or_default()).read_to_end(&mut out);
             return read.map(|_| out).map_err(|e| format!("{name}: {e}"));
         }
         at = data + size;
@@ -300,7 +322,7 @@ pub fn http() -> ureq::Agent {
 }
 
 pub fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
-    // More than ureq's 10 MB, which the AppImage is over.
+    // More than ureq's 10 MB, which Keyhole's own releases can be over.
     http().get(url).call()?.body_mut().with_config().limit(100 << 20).read_to_vec()
 }
 
@@ -341,8 +363,8 @@ pub fn never_ran(game: &Path) -> bool {
 pub fn problem(game: &Path, ours: Option<&[u8]>) -> Res<Option<&'static str>> {
     Ok(if dll_outdated(game, ours)? {
         Some("Keyhole is missing from the game folder or out of date")
-    } else if active_panacea(game)? {
-        Some("Panacea (version.dll) is active and would replace the same files")
+    } else if active_panacea(game)?.is_some() {
+        Some("OpenKH's Panacea is active and would replace the same files")
     } else if needs_lua(game)? {
         Some("Some of your mods have Lua scripts, which need LuaBackend. Set up downloads it from GitHub")
     } else {
@@ -376,8 +398,8 @@ pub fn set_up(game: &Path, ours: Option<&[u8]>) -> Res<()> {
     if outdated && ours.is_none() {
         return Err("dinput8.dll is not next to the manager, so there is nothing to install".into());
     }
-    if active_panacea(game)? {
-        let (from, to) = (game.join("version.dll"), game.join("version.dll.off"));
+    while let Some(name) = active_panacea(game)? {
+        let (from, to) = (game.join(name), game.join(format!("{name}.off")));
         if to.exists() {
             return Err(format!("{} already exists, delete one of the two", to.display()));
         }
@@ -584,11 +606,14 @@ mod tests {
         assert!(problem(&t.0, ours).is_err() && set_up(&t.0, ours).is_err());
         t.put("dinput8.dll", "keyhole.log v1");
         t.put("version.dll", "a Panacea build");
+        t.put("DBGHELP.dll", "a Panacea build");
         assert!(problem(&t.0, None).unwrap().is_some());
         set_up(&t.0, ours).unwrap();
         assert_eq!(problem(&t.0, ours), Ok(None));
         assert_eq!(problem(&t.0, None), Ok(None));
-        assert!(t.0.join("version.dll.off").is_file() && !t.0.join("version.dll").exists());
+        for name in ["version.dll", "DBGHELP.dll"] {
+            assert!(t.0.join(format!("{name}.off")).is_file() && !t.0.join(name).exists());
+        }
         assert!(never_ran(&t.0));
 
         // LuaBackend is only asked for by mods with scripts, and one that is already there is used.

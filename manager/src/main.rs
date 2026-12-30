@@ -176,14 +176,15 @@ impl Manager {
         let [_, _, kh2, _, kh3d] = &GAMES;
         let last = saved("selected").and_then(|id| GAMES.iter().find(|g| g.id == id));
         let mut m = Self::new(last.unwrap_or(kh2), [folder(kh2), folder(kh3d)], fs::read(here.join("dinput8.dll")).ok(), pad::listen(cc.egui_ctx.clone()));
-        if update::appimage().is_some() {
+        if update::app().is_some() {
             m.newer = Some(background(&cc.egui_ctx, update::newer));
         }
         m
     }
 
     fn folder(&self) -> PathBuf {
-        self.folders[release(self.game)].trim().into()
+        // Windows opens the wrong folder when a typed path has forward slashes, and this turns them around.
+        PathBuf::from(self.folders[release(self.game)].trim()).components().collect()
     }
 
     fn mods_folder(&self) -> PathBuf {
@@ -254,7 +255,7 @@ impl Manager {
         if ready {
             self.actions(ui);
         }
-        if let (Some(version), Some(app)) = (self.update.clone(), update::appimage()) {
+        if let (Some(version), Some(app)) = (self.update.clone(), update::app()) {
             ui.horizontal_wrapped(|ui| {
                 if ui.button("Update Keyhole").clicked() {
                     self.message = Ok(format!("Downloading Keyhole v{version}..."));
