@@ -93,6 +93,10 @@ denser list with the icons in it.
 
 ![The same list with larger controls, on a screen the size of the Steam Deck's](docs/images/steam-deck.png)
 
+"Theme" in the settings switches between light and dark. "System" follows Windows, and on Linux it takes the colors of
+your KDE color scheme. If you change the scheme while the manager is open, it updates when you switch to its window. On
+Linux without KDE, "System" is dark.
+
 It also works with a controller: D-pad or left stick to move, A to select, B to go back. On a Steam Deck,
 add the manager to Steam as a non-Steam game so Steam passes the controls on. Selecting a text field
 opens the on-screen keyboard, or press Steam + X.
