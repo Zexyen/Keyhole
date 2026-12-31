@@ -32,7 +32,7 @@ pub struct Overlay {
     pub slots: Vec<Slot>,
 }
 
-pub(crate) fn walk(dir: &Path, rel: &str, found: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
+pub fn walk(dir: &Path, rel: &str, found: &mut Vec<(String, PathBuf)>) -> io::Result<()> {
     for e in fs::read_dir(dir)? {
         let p = e?.path();
         let name = p.file_name().unwrap().to_string_lossy().into_owned();

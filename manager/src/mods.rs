@@ -1,11 +1,14 @@
 //! Everything the manager does to the game folder.
 use dinput8::games::{GAMES, Game};
-use dinput8::overlay::{ORDER, all_mods, enabled, game_dir, list_dir, mod_name};
+use dinput8::overlay::{ORDER, all_mods, enabled, game_dir, list_dir, mod_name, walk};
 use dinput8::{plugins, recipe};
 use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::{fs, io};
+use std::path::{Component, Path, PathBuf};
+use std::{fs, io, iter};
+use zip::write::SimpleFileOptions;
+use zip::{ZipArchive, ZipWriter};
 
 pub type Res<T> = Result<T, String>;
 
@@ -219,6 +222,176 @@ pub fn load_preset(mods: &Path, preset: &Preset, list: &[Mod]) -> Res<String> {
     if gone.is_empty() { Ok(done) } else { Err(format!("{done}, but these mods are not installed: {}", gone.join(", "))) }
 }
 
+/// What to send someone so they can import a preset.
+pub struct Export {
+    /// `keyhole|game|name|mod|mod...`. A mod with a slash is on GitHub, the others are only in the ZIP.
+    /// It's all on one line, as a text field turns pasted line breaks into spaces.
+    pub code: String,
+    /// The mods GitHub doesn't have. With none of these the code is enough.
+    local: Vec<(String, PathBuf)>,
+}
+
+impl Export {
+    pub fn needs_zip(&self) -> bool {
+        !self.local.is_empty()
+    }
+}
+
+/// `author/repository` for a mod that was cloned from GitHub.
+fn source(dir: &Path) -> Option<String> {
+    let git = git2::Repository::open(dir).ok()?;
+    let origin = git.find_remote("origin").ok()?;
+    let url = origin.url().ok()?;
+    let (author, name) = repo(url.strip_prefix("https://github.com/")?)?;
+    Some(format!("{author}/{name}"))
+}
+
+pub fn export(game: &Game, preset: &Preset, list: &[Mod]) -> Res<Export> {
+    if preset.mods.is_empty() {
+        return Err(format!("{} has no mods to share", preset.name));
+    }
+    let mut code = format!("keyhole|{}|{}", game.id, preset.name.replace('|', " "));
+    let mut local = vec![];
+    for name in &preset.mods {
+        let m = list.iter().find(|m| m.name == *name);
+        let m = m.ok_or(format!("{} was not exported: {name} is not installed", preset.name))?;
+        let entry = source(&m.dir).unwrap_or_else(|| {
+            local.push((name.clone(), m.dir.clone()));
+            name.clone()
+        });
+        if entry.contains('|') {
+            return Err(format!("{} was not exported: rename the folder {name}, it can't have a | in it", preset.name));
+        }
+        code += &format!("|{entry}");
+    }
+    Ok(Export { code, local })
+}
+
+/// The file in the ZIP that has the code. The mods are in `mods/` next to it.
+const CODE: &str = "preset.txt";
+
+pub fn write_zip(to: &Path, export: &Export) -> Res<()> {
+    let mut files = vec![];
+    for (name, dir) in &export.local {
+        at(dir, walk(dir, &format!("mods/{name}"), &mut files))?;
+    }
+    // Git's folder can have a login in it, and nobody needs the history.
+    files.retain(|(rel, _)| rel.split('/').all(|part| part != ".git"));
+    let new = to.with_extension("new");
+    let write = || -> zip::result::ZipResult<()> {
+        let mut zip = ZipWriter::new(io::BufWriter::new(File::create(&new)?));
+        zip.start_file(CODE, SimpleFileOptions::default())?;
+        io::Write::write_all(&mut zip, export.code.as_bytes())?;
+        for (rel, path) in &files {
+            let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+            let mut file = File::open(path).map_err(named)?;
+            // The format needs to know up front when a file is 4 GB or more.
+            let large = file.metadata()?.len() >= u32::MAX.into();
+            zip.start_file(rel, SimpleFileOptions::default().large_file(large))?;
+            io::copy(&mut file, &mut zip).map_err(named)?;
+        }
+        io::Write::flush(&mut zip.finish()?)?;
+        Ok(())
+    };
+    let done = write().map_err(|e| format!("The preset was not exported: {e}")).and_then(|()| at(to, fs::rename(&new, to)));
+    done.inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })
+}
+
+/// Takes one mod out of an exported ZIP. Anyone can make one of those, so nothing in it gets to pick a place outside `to`.
+fn unpack(zip: &mut ZipArchive<File>, name: &str, to: &Path) -> Res<()> {
+    at(to, fs::create_dir_all(to))?;
+    let inside = Path::new("mods").join(name);
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i).map_err(|e| format!("{name}: {e}"))?;
+        let Some(path) = file.enclosed_name().filter(|_| file.is_file()) else { continue };
+        let Ok(rel) = path.strip_prefix(&inside) else { continue };
+        if rel.components().any(|c| !matches!(c, Component::Normal(n) if n != ".git")) {
+            continue;
+        }
+        let path = to.join(rel);
+        at(&path, fs::create_dir_all(path.parent().unwrap()))?;
+        at(&path, File::create(&path).and_then(|mut out| io::copy(&mut file, &mut out)))?;
+    }
+    Ok(())
+}
+
+/// Whether a mod from someone else's ZIP can have this as its folder name.
+fn safe_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with(['.', '_'])
+        && !name.contains(|c: char| c.is_control() || "/\\:".contains(c))
+        // Those are the other games' lists.
+        && GAMES.iter().all(|g| g.id == "kh2" || !g.id.eq_ignore_ascii_case(name))
+}
+
+pub fn import_zip(mods: &Path, game: &Game, path: &Path) -> Res<String> {
+    let broken = |e: &dyn std::fmt::Display| format!("{} is not an exported preset: {e}", path.display());
+    let mut zip = ZipArchive::new(at(path, File::open(path))?).map_err(|e| broken(&e))?;
+    let mut code = String::new();
+    zip.by_name(CODE).map_err(|e| broken(&e))?.take(1 << 20).read_to_string(&mut code).map_err(|e| broken(&e))?;
+    import(mods, game, &code, Some(zip))
+}
+
+/// Installs the mods that are missing, turned off, and adds the preset. What's on now stays as it is until the preset is loaded.
+pub fn import(mods: &Path, game: &Game, code: &str, mut zip: Option<ZipArchive<File>>) -> Res<String> {
+    let mut parts = code.trim().split('|');
+    let (Some("keyhole"), Some(id), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
+        return Err("This is not a preset code. They start with keyhole|".into());
+    };
+    if id != game.id {
+        let title = GAMES.iter().find(|g| g.id == id).map_or(id, |g| g.title);
+        return Err(format!("This preset is for {title}. Switch to that game and import it again"));
+    }
+    // A line break or tab would end up as something else in presets.txt.
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Err("This preset code has no name in it".into());
+    }
+    let (mut ids, mut kept, mut failed) = (vec![], vec![], vec![]);
+    for entry in parts {
+        let github = repo(entry);
+        if github.is_none() && !safe_name(entry) {
+            failed.push(format!("{entry:?} is not a mod"));
+            continue;
+        }
+        let id = github.map_or(entry.into(), |(author, name)| format!("{author}-{name}"));
+        at(mods, fs::create_dir_all(mods))?;
+        // Someone who cloned it by hand can have it under another name.
+        let same = |d: &PathBuf| mod_name(d).eq_ignore_ascii_case(&id) || github.is_some() && source(d).is_some_and(|s| s.eq_ignore_ascii_case(entry));
+        if let Some(dir) = at(mods, all_mods(mods))?.iter().find(|d| same(d)) {
+            if github.is_none() {
+                kept.push(mod_name(dir));
+            }
+            ids.push(mod_name(dir));
+            continue;
+        }
+        let installed = match (github, &mut zip) {
+            (Some(_), _) => install(mods, game, entry),
+            (None, Some(zip)) => place(mods, game, &id, |tmp| unpack(zip, entry, tmp)),
+            (None, None) => Err("it's not on GitHub, ask for the ZIP".into()),
+        };
+        match installed {
+            Ok(_) => at(mods, fs::rename(mods.join(&id), mods.join(format!("_{id}"))))?,
+            Err(e) => failed.push(format!("{id}: {e}")),
+        }
+        ids.push(id);
+    }
+    let mut presets = presets(mods)?;
+    // Importing the same one again is how to retry a failed download, but another preset with this name has to stay.
+    let free = |n: &String| presets.iter().all(|p| p.name != *n || p.mods == ids);
+    let name = iter::once(name.clone()).chain((2..).map(|i| format!("{name} ({i})"))).find(free).unwrap();
+    presets.retain(|p| p.name != name);
+    presets.push(Preset { name: name.clone(), mods: ids });
+    write_presets(mods, &presets)?;
+    let mut done = format!("Imported {name}. Load it to turn its mods on");
+    if !kept.is_empty() {
+        done += &format!(". You already had these, so yours were kept: {}", kept.join(", "));
+    }
+    if failed.is_empty() { Ok(done) } else { Err(format!("{done}. Failed:\n{}", failed.join("\n"))) }
+}
+
 /// A linked mod only loses its link.
 pub fn remove(m: &Mod) -> Res<()> {
     at(&m.dir, fs::remove_dir_all(&m.dir))
@@ -299,6 +472,11 @@ fn names(mods: &Path) -> Res<Vec<String>> {
 }
 
 fn install_from(mods: &Path, game: &Game, url: &str, name: &str) -> Res<String> {
+    place(mods, game, name, |tmp| git(clone(url, tmp)).map(|_| ()))
+}
+
+/// Installs the mod that `fill` puts in the folder it gets.
+fn place(mods: &Path, game: &Game, name: &str, fill: impl FnOnce(&Path) -> Res<()>) -> Res<String> {
     let mut names = names(mods)?;
     if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
         return Err(format!("{name} is already installed"));
@@ -308,7 +486,7 @@ fn install_from(mods: &Path, game: &Game, url: &str, name: &str) -> Res<String> 
     if tmp.exists() {
         at(&tmp, fs::remove_dir_all(&tmp))?;
     }
-    git(clone(url, &tmp))?;
+    fill(&tmp)?;
     if let Err(e) = about(&tmp, game) {
         at(&tmp, fs::remove_dir_all(&tmp))?;
         return Err(format!("{name} was not installed. {e}"));
@@ -567,6 +745,78 @@ mod tests {
     }
 
     #[test]
+    fn presets_can_be_shared() {
+        let (t, other) = (Tmp::new("export"), Tmp::new("import"));
+        for m in ["hub", "own", "last"] {
+            t.put(&format!("{m}/kh2/x"), m);
+        }
+        t.put("own/part/.git", "secret");
+        let git = git2::Repository::init(t.0.join("hub")).unwrap();
+        git.remote("origin", "https://github.com/me/Hub.git").unwrap();
+        // The login in this one must not get out.
+        let git = git2::Repository::init(t.0.join("own")).unwrap();
+        git.remote("origin", "https://me:token@github.com/me/own").unwrap();
+        let all = |t: &Tmp| list(&t.0, &GAMES[2]).unwrap();
+        let export = |mods: &[&str]| {
+            let preset = Preset { name: "My | pack".into(), mods: mods.iter().map(|m| m.to_string()).collect() };
+            super::export(&GAMES[2], &preset, &all(&t))
+        };
+        assert!(export(&[]).is_err() && export(&["gone"]).is_err());
+        let code = export(&["hub"]).unwrap();
+        assert_eq!((&code.code[..], code.needs_zip()), ("keyhole|kh2|My   pack|me/Hub", false));
+        let zip = export(&["own", "hub", "last"]).unwrap();
+        assert!(zip.needs_zip());
+        let file = other.0.join("pack.zip");
+        write_zip(&file, &zip).unwrap();
+        assert!(!other.0.join("pack.new").exists());
+        let names: Vec<_> = ZipArchive::new(File::open(&file).unwrap()).unwrap().file_names().map(|n| n.unwrap().into_owned()).collect();
+        assert_eq!(names.len(), 3, "{names:?}");
+
+        // Already there under another name and turned off, so nothing is downloaded.
+        other.put("_mine/kh2/x", "");
+        git2::Repository::init(other.0.join("_mine")).unwrap().remote("origin", "https://github.com/me/hub").unwrap();
+        other.put("last/kh2/x", "theirs");
+        save_preset(&other.0, "My pack", &[]).unwrap();
+        assert!(import_zip(&other.0, &GAMES[3], &file).unwrap_err().contains("Kingdom Hearts II"));
+        for _ in 0..2 {
+            assert!(import_zip(&other.0, &GAMES[2], &file).unwrap().contains("kept"));
+            let p = presets(&other.0).unwrap();
+            assert_eq!((p.len(), &p[1].name[..], &p[1].mods[..]), (2, "My pack (2)", &["own", "mine", "last"].map(String::from)[..]));
+        }
+        assert_eq!(fs::read(other.0.join("_own/kh2/x")).unwrap(), b"own");
+        assert_eq!(fs::read(other.0.join("last/kh2/x")).unwrap(), b"theirs");
+        load_preset(&other.0, &presets(&other.0).unwrap()[1], &all(&other)).unwrap();
+        assert_eq!(other.names(), named(&[("own", true), ("mine", true), ("last", true)]));
+    }
+
+    #[test]
+    fn a_shared_preset_stays_in_its_folder() {
+        let t = Tmp::new("evil");
+        let (mods, file) = (t.0.join("mods"), t.0.join("evil.zip"));
+        let mut zip = ZipWriter::new(File::create(&file).unwrap());
+        let code = "keyhole|kh2|a\n\tb|ok|..|../up|bbs|_x|C:x|";
+        for (name, data) in [(CODE, code), ("mods/ok/kh2/x", ""), ("mods/ok/../../../up", ""), ("mods/ok/../up", ""), ("mods/ok/.git/config", "")] {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            io::Write::write_all(&mut zip, data.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
+        assert_eq!(import_zip(&mods, &GAMES[2], &file).unwrap_err().lines().count(), 7);
+        let p = presets(&mods).unwrap();
+        assert_eq!((p.len(), &p[0].name[..], &p[0].mods[..]), (1, "a b", &["ok".to_string()][..]));
+        let inside = |dir: &Path| {
+            let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(inside(&t.0), ["evil.zip", "mods"]);
+        assert_eq!(inside(&mods), ["_ok", ORDER, PRESETS]);
+        assert_eq!(inside(&mods.join("_ok")), ["kh2"]);
+        for bad in ["", "me/mod", "keyhole", "keyhole|kh2", "keyhole|kh2| "] {
+            assert!(import(&mods, &GAMES[2], bad, None).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
     fn every_game_has_its_own_list() {
         let t = Tmp::new("lists");
         let [kh1, _, kh2, bbs, _] = &GAMES;
@@ -677,6 +927,11 @@ mod tests {
         let repo = git2::Repository::open(t.0.join("shananas-AutoBoosts")).unwrap();
         assert!(repo.is_shallow());
         assert_eq!(update_all(&t.0).unwrap(), "No updates");
+        let shared = Preset { name: "Shared".into(), mods: vec!["shananas-AutoBoosts".into()] };
+        let code = export(&GAMES[2], &shared, &list(&t.0, &GAMES[2]).unwrap()).unwrap().code;
+        let friend = Tmp::new("friend");
+        import(&friend.0, &GAMES[2], &code, None).unwrap();
+        assert_eq!(friend.names(), named(&[("shananas-AutoBoosts", false)]), "off until the preset is loaded");
         // The same mod as someone would have it who installed it long ago.
         let dir = t.0.join("shananas-AutoBoosts");
         let newest = repo.head().unwrap().target();
