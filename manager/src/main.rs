@@ -144,6 +144,8 @@ struct Manager {
     presets: Vec<Preset>,
     /// The name typed for a preset.
     preset: String,
+    /// The code pasted to import a preset.
+    code: String,
     pad: Receiver<Pad>,
     /// Name of the mod the details are about.
     selected: String,
@@ -186,6 +188,7 @@ impl Manager {
             choosing: false,
             presets: vec![],
             preset: String::new(),
+            code: String::new(),
             pad,
             pad_used: false,
             selected: String::new(),
@@ -578,7 +581,26 @@ impl Manager {
                 self.done(r.map(|()| format!("Saved {}", self.preset.trim())));
             }
         });
-        let mut load = None;
+        row(ui, height, Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Import ZIP...").clicked() {
+                let (folder, game) = (self.mods_folder(), self.game);
+                self.message = Ok("Importing...".into());
+                self.start(ui.ctx(), move || {
+                    let dialog = rfd::FileDialog::new().set_title("Choose an exported preset").add_filter("ZIP", &["zip"]);
+                    dialog.pick_file().map_or(Ok(String::new()), |zip| mods::import_zip(&folder, game, &zip))
+                });
+            }
+            let import = ui.button("Import").clicked();
+            let field = field(ui, height, &mut self.code, "Paste a preset code from someone else");
+            self.keyboard(&field);
+            if import || field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                let (folder, game, code) = (self.mods_folder(), self.game, std::mem::take(&mut self.code));
+                self.message = Ok("Importing...".into());
+                self.start(ui.ctx(), move || mods::import(&folder, game, &code, None));
+            }
+        });
+        ui.weak("Importing installs the mods you don't have. Mods can run programs, so only import presets from people you trust.");
+        let (mut load, mut export) = (None, None);
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for (i, p) in self.presets.iter().enumerate() {
                 ui.scope_builder(egui::UiBuilder::new().scope_id(Id::unique(("preset", &p.name))), |ui| {
@@ -591,7 +613,11 @@ impl Manager {
                         if open.clicked() {
                             load = Some(i);
                         }
-                        for r in [&remove, &open] {
+                        let share = ui.button("Export");
+                        if share.clicked() {
+                            export = Some(i);
+                        }
+                        for r in [&remove, &open, &share] {
                             if r.gained_focus() {
                                 r.scroll_to_me(None);
                             }
@@ -603,6 +629,9 @@ impl Manager {
                 });
             }
         });
+        if let Some(i) = export {
+            self.export(ui.ctx(), i);
+        }
         if let Some(i) = load {
             let r = mods::load_preset(&self.mods_folder(), &self.presets[i], &self.mods);
             // Ready to be replaced after a change to its mods.
@@ -611,6 +640,26 @@ impl Manager {
             self.icons = Icons::new();
             self.done(r);
         }
+    }
+
+    /// Copies a code, or saves a ZIP if some of the mods aren't on GitHub.
+    fn export(&mut self, ctx: &egui::Context, i: usize) {
+        let preset = &self.presets[i];
+        let export = match mods::export(self.game, preset, &self.mods) {
+            Ok(e) => e,
+            Err(e) => return self.message = Err(e),
+        };
+        if !export.needs_zip() {
+            self.message = Ok(format!("Copied a code for {}, paste it to whoever you want to share it with", preset.name));
+            return ctx.copy_text(export.code);
+        }
+        let file: String = preset.name.chars().map(|c| if c.is_alphanumeric() || " -_.()".contains(c) { c } else { '_' }).collect();
+        self.message = Ok("Some of these mods aren't on GitHub, so this makes a ZIP with them in it...".into());
+        self.start(ctx, move || {
+            let dialog = rfd::FileDialog::new().set_title("Export the preset").set_file_name(format!("{file}.zip"));
+            let Some(to) = dialog.add_filter("ZIP", &["zip"]).save_file() else { return Ok(String::new()) };
+            mods::write_zip(&to, &export).map(|()| format!("Exported to {}", to.display()))
+        });
     }
 
     fn confirm_removal(&mut self, ui: &mut egui::Ui) {

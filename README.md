@@ -78,6 +78,12 @@ is in a separate Steam release, so it has its own game folder and needs its own 
 - "Presets" saves the mods that are on, with their order, under a name. Loading a preset turns every other mod off and
   puts them below the preset's mods. Each game has its own presets, in `presets.txt` next to the mods. A preset
   doesn't contain the mods themselves, so it can't bring back one you removed.
+- "Export" next to a preset lets you share it. If all its mods are from GitHub, it copies a short code to the clipboard.
+  Otherwise it saves a ZIP with the code and the mods that are only on your computer. Mods from GitHub are always
+  downloaded from there, so your own edits to them aren't shared.
+- To import a preset, paste the code or choose the ZIP under "Presets". It installs the mods you don't have, turned off,
+  and "Load" turns them on. If you already have a mod, yours is kept. Mods can run programs, so only import presets from
+  people you trust.
 
 "Play" starts the selected game with your mods, without the collection's launcher. On Linux it uses the Proton
 version and prefix the game last used in Steam, so start it from Steam once before. Steam has to be running, and it only
