@@ -30,6 +30,9 @@ pub fn changes(game: &str) -> &'static [Change] {
             ("66 89 7c 24 28 48 89 7c 24 20 85 c9 48 8b cb 75 ?? 48 8d 15 ?? ?? ?? ?? e8 ?? ?? ?? ?? 40 88 bb bc 00 00 00", 15, JMP),
             // Whether a button was pressed during the drawings.
             ("0f b7 d0 48 8b cb e8 ?? ?? ?? ?? 85 c0 74 ?? 80 bb bc 00 00 00 03 7c", 13, NOP_2),
+            // The first title also leaves out the music, as it's normally only the logos. This jumps to where the music
+            // starts instead of past it, which is still after the movie.
+            ("84 c0 0f 84 78 01 00 00 40 84 f6 0f 85 16 01 00 00", 4, &[0x1f]),
         ],
         "recom" => &[
             // Whether it was told to leave out the logos.
