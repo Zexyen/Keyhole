@@ -227,7 +227,7 @@ impl View {
         let (y, height) = match line(id) {
             (false, i) => (self.rows.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1), self.row - 2.0),
             (true, i) => {
-                let gap = [8, 12, BINDINGS].iter().filter(|start| i >= **start).count();
+                let gap = [9, 13, BINDINGS].iter().filter(|start| i >= **start).count();
                 (108.0 + 25.0 * i as f32 + [0.0, 29.0, 58.0, 72.0][gap], 24.0)
             }
         };
@@ -364,7 +364,7 @@ impl View {
         let at = |v: &Self, y: f32, h: f32| RECT { left: v.px(38.0), top: v.px(y), right, bottom: v.px(y + h) };
         self.text(if settings { "Settings" } else { "KINGDOM HEARTS" }, at(self, 30.0, 38.0), 30.0, 700, BRIGHT, DT_LEFT);
         let (headings, size, note) = if settings {
-            (vec![("Display", 84.0), ("Sound", 313.0), ("Controls", 442.0)], 16.0, 16.0)
+            (vec![("Display", 84.0), ("Sound", 338.0), ("Controls", 467.0)], 16.0, 16.0)
         } else {
             (self.headings.clone(), if self.row < 40.0 { 19.0 } else { 22.0 }, 14.0)
         };

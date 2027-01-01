@@ -12,18 +12,19 @@ pub fn game(exe: &Path) -> Option<&'static str> {
     GAMES.iter().find(|g| name.eq_ignore_ascii_case(g.exe)).map(|g| g.id)
 }
 
-/// The game menu leaves this file in the game folder while its Ultrawide setting is on.
-const ULTRAWIDE: &str = "keyhole-ultrawide.txt";
+/// The game menu leaves one of these files in the game folder while that setting is on.
+pub const ULTRAWIDE: &str = "keyhole-ultrawide.txt";
+pub const SKIP_INTROS: &str = "keyhole-skip-intros.txt";
 
-pub fn ultrawide(root: &Path) -> bool {
-    root.join(ULTRAWIDE).is_file()
+pub fn is_on(root: &Path, setting: &str) -> bool {
+    root.join(setting).is_file()
 }
 
-pub fn set_ultrawide(root: &Path, on: bool) -> io::Result<()> {
+pub fn turn(root: &Path, setting: &str, on: bool) -> io::Result<()> {
     if on {
-        return fs::write(root.join(ULTRAWIDE), "");
+        return fs::write(root.join(setting), "");
     }
-    fs::remove_file(root.join(ULTRAWIDE)).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+    fs::remove_file(root.join(setting)).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
 }
 
 pub fn is_plugin(rel: &str) -> bool {
@@ -65,7 +66,7 @@ pub fn stage(mods: &Path, game: &str, to: &Path, log: &dyn Fn(&str)) -> io::Resu
     }
     // It doesn't know Re:Chain of Memories. It goes before the mods, so a copy someone installed as a mod replaces this
     // one instead of both changing the same code.
-    if game != "recom" && mods.parent().is_some_and(ultrawide) {
+    if game != "recom" && mods.parent().is_some_and(|root| is_on(root, ULTRAWIDE)) {
         let dll = to.join("dll");
         let copy = || fs::create_dir_all(&dll).and_then(|()| fs::write(dll.join("ultrawide.dll"), include_bytes!("ultrawide.dll")));
         if let Err(e) = copy() {
@@ -197,15 +198,15 @@ mod tests {
         };
         fs::create_dir_all(t.join("mods/own/kh2/dll")).unwrap();
         fs::write(t.join("mods/own/kh2/dll/ultrawide.dll"), "own").unwrap();
-        set_ultrawide(&t, false).unwrap();
+        turn(&t, ULTRAWIDE, false).unwrap();
         assert!(run("kh1").is_none());
-        set_ultrawide(&t, true).unwrap();
+        turn(&t, ULTRAWIDE, true).unwrap();
         for game in ["kh1", "bbs", "kh3d"] {
             assert!(run(game).is_some_and(|d| d.starts_with(b"MZ")), "{game}");
         }
         assert!(run("recom").is_none());
         assert_eq!(run("kh2").unwrap(), b"own", "the mod someone installed wins");
-        set_ultrawide(&t, false).unwrap();
+        turn(&t, ULTRAWIDE, false).unwrap();
         assert!(run("kh1").is_none() && run("kh2").is_some());
         fs::remove_dir_all(&t).unwrap();
     }
