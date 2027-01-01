@@ -125,7 +125,7 @@ the version it knows. The places of the settings in it are in [`menu/src/setting
 folder, and the DLL then loads the mod that's built into it as a plugin.
 
 "Skip intros" works the same way with `keyhole-skip-intros.txt`. The games can already skip their intro, when you press a
-button or come back to the title, so the DLL changes one or two checks in the game's memory to always do that. It finds
+button or come back to the title, so the DLL changes a few checks in the game's memory to always do that. It finds
 them by the bytes of the code around them, and changes nothing if it doesn't find them all. Code:
 [`src/intro.rs`](../src/intro.rs)
 
