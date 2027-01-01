@@ -12,7 +12,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
@@ -55,6 +55,8 @@ const KEY_RIGHT: (usize, usize) = (711, 665);
 /// The place of the picked item, or less than 0.
 static CHOICE: AtomicI32 = AtomicI32::new(-1);
 static PAD: Mutex<Pad> = Mutex::new(Pad::new());
+/// When the other list was opened.
+static SWITCHED: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
 }
@@ -578,9 +580,18 @@ fn switch(window: HWND, to: i32) {
     // Before the others are hidden, as that would take the focus away.
     unsafe { SetFocus(button(to)) };
     show(false, !settings);
+    SWITCHED.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+}
+
+/// Steam can send a controller's button as a key too, so one press would go back and then quit, or open the settings and change one.
+fn just_switched() -> bool {
+    unsafe { GetTickCount64() }.saturating_sub(SWITCHED.load(Ordering::Relaxed)) < 300
 }
 
 fn back(window: HWND) {
+    if just_switched() {
+        return;
+    }
     if selected() >= FIRST_SETTING {
         switch(window, FIRST + ITEMS.iter().position(|i| i.code == collections::SETTINGS).unwrap() as i32);
         play(Sound::Cancel, false);
@@ -591,6 +602,9 @@ fn back(window: HWND) {
 
 /// Does what the selected button is for.
 fn pick(window: HWND) {
+    if just_switched() {
+        return;
+    }
     match line(selected()) {
         (false, i) if ITEMS[i].code == collections::SETTINGS => open_settings(window),
         (false, i) if ITEMS[i].code == QUIT => back(window),
@@ -665,7 +679,8 @@ unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 _ => (),
             },
             WM_TIMER => {
-                let press = PAD.lock().unwrap().press(buttons().unwrap_or(0), GetTickCount64());
+                // A controller that drops out for a moment hasn't let go of its buttons, otherwise they'd count again.
+                let press = buttons().and_then(|b| PAD.lock().unwrap().press(b, GetTickCount64()));
                 // Presses meant for another window must not reach this one behind it.
                 let Some(press) = press.filter(|_| GetForegroundWindow() == window) else { return 0 };
                 show_prompts(window, true);
@@ -688,6 +703,13 @@ unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             WM_NEXTDLGCTL => _ = SetFocus(if l != 0 { w as _ } else { GetNextDlgTabItem(window, GetFocus(), w as _) }),
             WM_MOUSEWHEEL => {
                 if selected() >= FIRST_SETTING {
+                    // The controller or the keyboard can have moved the focus away from the setting under the mouse.
+                    let mut mouse = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut mouse);
+                    let under = WindowFromPoint(mouse);
+                    if GetParent(under) == window && under != GetFocus() {
+                        SetFocus(under);
+                    }
                     change(window, (w >> 16) as i16 > 0);
                 }
             }
@@ -727,6 +749,8 @@ unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             // The picture covers all of it, and clearing it first would flicker.
             WM_ERASEBKGND => return 1,
+            // The buttons do clear theirs, which would flash white.
+            WM_CTLCOLORBTN => return GetStockObject(NULL_BRUSH) as _,
             WM_DESTROY => PostQuitMessage(0),
             _ => return DefWindowProcW(window, msg, w, l),
         }
