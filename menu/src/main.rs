@@ -6,9 +6,12 @@
 
 mod art;
 mod collections;
+mod music;
 mod pad;
 #[cfg(windows)]
 mod places;
+#[cfg(windows)]
+mod player;
 mod settings;
 mod sound;
 #[cfg(windows)]

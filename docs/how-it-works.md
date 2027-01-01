@@ -113,6 +113,10 @@ to `keyhole-menu-start.txt` in the folder of the other collection, and opens `st
 there finds the file, deletes it and starts the game without showing itself. Changed settings are passed on in
 `keyhole-menu-settings.txt`.
 
+The title music comes out of each game's archives, except for the movies, which have it with the original menu, and
+χ Back Cover, which has a video for its title screen. Most of it is Ogg Vorbis inside one of Square Enix's `.scd` files with
+only the header scrambled. Which file belongs to which game is in [`menu/src/collections.rs`](../menu/src/collections.rs).
+
 The covers, button icons and sounds come out of `Image/Mare.pkg` and `Image/Launcher28.pkg`, which have the same format as
 the games' archives. The settings are in `config1525.dat` and `config28.dat`, in the folder of your Steam account under
 `Documents/My Games`. Keyhole only changes the two bytes of the setting you change, and leaves the file alone if it isn't

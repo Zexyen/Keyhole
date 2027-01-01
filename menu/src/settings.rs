@@ -32,6 +32,7 @@ const SIZE: usize = 0x1a;
 const FILTER: usize = 0x24;
 const STRENGTH: usize = 0x26;
 const MASTER: usize = 0x28;
+const MUSIC: usize = 0x2a;
 const EFFECTS: usize = 0x2c;
 const ICONS: usize = 0x30;
 const CONFIRM: usize = 0x32;
@@ -49,7 +50,7 @@ pub const SETTINGS: [Setting; 16] = [
     setting("Color filter", FILTER, Kind::List(&[("Off", 0), ("Protanopia", 1), ("Deuteranopia", 2), ("Tritanopia", 3)])),
     setting("Filter strength", STRENGTH, Kind::Number(1, 10)),
     setting("Master volume", MASTER, Kind::Number(0, 10)),
-    setting("Music", 0x2a, Kind::Number(0, 10)),
+    setting("Music", MUSIC, Kind::Number(0, 10)),
     setting("Sound effects", EFFECTS, Kind::Number(0, 10)),
     setting("Voices", 0x2e, Kind::Number(0, 10)),
     setting("Confirm button", CONFIRM, Kind::List(&[("A / Cross", 0), ("B / Circle", 1)])),
@@ -113,7 +114,16 @@ impl Config {
 
     /// How loud the games play their sound effects, from 0 to 1.
     pub fn volume(&self) -> f32 {
-        [MASTER, EFFECTS].iter().map(|at| self.get(*at).clamp(0, 10) as f32 / 10.0).product()
+        self.loudness(EFFECTS)
+    }
+
+    /// The same for their music.
+    pub fn music(&self) -> f32 {
+        self.loudness(MUSIC)
+    }
+
+    fn loudness(&self, of: usize) -> f32 {
+        [MASTER, of].iter().map(|at| self.get(*at).clamp(0, 10) as f32 / 10.0).product()
     }
 
     pub fn swapped(&self) -> bool {

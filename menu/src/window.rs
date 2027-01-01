@@ -6,6 +6,7 @@ use crate::pad::{DOWN, LEFT, Pad, Press, RIGHT, UP};
 use crate::settings::{Config, SETTINGS};
 use crate::sound::{self, Sound, Sounds};
 use crate::places;
+use crate::player::Player;
 use dinput8::pkg::Archives;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -137,6 +138,7 @@ struct View {
     icons: Option<Art>,
     config: Option<Config>,
     sounds: Option<Sounds>,
+    music: Player,
     /// What is playing, as Windows reads it from here until it's done.
     playing: Vec<u8>,
     /// The id of the button that is drawn as selected.
@@ -191,6 +193,7 @@ impl View {
                 icons: archives[home].as_ref().and_then(art::icons),
                 sounds: archives[home].as_ref().and_then(sound::read),
                 archives,
+                music: Player::new(folders.map(|f| f.map(Path::to_path_buf)), config.as_ref().map_or(1.0, Config::music)),
                 game: &ITEMS[0],
                 art: None,
                 config,
@@ -329,6 +332,7 @@ impl View {
             self.game = game;
             let read = |home: usize| art::cover(self.archives[home].as_ref()?, game.cover.as_ref()?.name, &COLLECTIONS[home].frame);
             self.art = game.home.and_then(read);
+            self.music.select(item);
         }
         let accent = self.game.cover.as_ref().map_or(BRIGHT, |c| c.color);
         let (width, height, (part, panel)) = (self.width, self.height, self.split(self.game));
@@ -474,6 +478,8 @@ pub fn choose(home: usize, here: &Path, other: Option<PathBuf>, selected: usize)
             }
         }
     }
+    // The music has to be gone before the original menu starts.
+    VIEW.set(None);
     usize::try_from(CHOICE.load(Ordering::Relaxed)).ok()
 }
 
@@ -541,6 +547,7 @@ fn selected() -> i32 {
 
 fn close(window: HWND, item: usize) {
     CHOICE.store(item as i32, Ordering::Relaxed);
+    VIEW.with_borrow(|v| v.as_ref().unwrap().music.change(|m| m.stop(0.4)));
     // The window stays until it's done, as the sound would stop with this program.
     play(if ITEMS[item].code == QUIT { Sound::Cancel } else { Sound::Start }, true);
     unsafe { DestroyWindow(window) };
@@ -601,6 +608,10 @@ fn change(window: HWND, forward: bool) {
     match result {
         Ok(false) => (),
         Ok(true) => {
+            VIEW.with_borrow(|v| {
+                let v = v.as_ref().unwrap();
+                v.music.change(|m| m.volume = v.config.as_ref().map_or(1.0, Config::music));
+            });
             play(Sound::Click, false);
             let (title, value) = VIEW.with_borrow(|v| v.as_ref().unwrap().label(id));
             // Only screen readers see this.

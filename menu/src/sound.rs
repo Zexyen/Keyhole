@@ -22,6 +22,14 @@ pub fn read(archives: &Archives) -> Option<Sounds> {
     Some(Sounds(archives.read(&hash("sound/se0000.win32.scd")).ok()??.data))
 }
 
+/// Where a sample starts in one of Square Enix's sound files.
+pub fn sample(d: &[u8], number: usize) -> Option<usize> {
+    let at = |at: usize| usize::try_from(i32_at(d, at)?).ok();
+    // Only two bytes of this are the size of the header.
+    let table = at((i32_at(d, 14)? & 0xffff) as usize + 12)?;
+    at(table + number * 4).filter(|_| d.starts_with(b"SEDBSSCF"))
+}
+
 impl Sounds {
     /// A whole WAV file, as that's what Windows can play from memory.
     pub fn wav(&self, sound: Sound, volume: f32) -> Option<Vec<u8>> {
@@ -66,11 +74,10 @@ impl Sounds {
     fn decode(&self, sample: usize) -> Option<[Vec<f32>; 2]> {
         let d = &self.0;
         let number = |at: usize| usize::try_from(i32_at(d, at)?).ok();
-        let table = number((number(14)? & 0xffff) + 12)?;
-        let at = number(table + sample * 4)?;
+        let at = self::sample(d, sample)?;
         let (size, sides, codec, extra) = (number(at)?, number(at + 4)?, number(at + 12)?, number(at + 24)?);
         let block = number(at + 44)? & 0xffff;
-        if !d.starts_with(b"SEDBSSCF") || (sides, codec) != (2, 12) || block < 16 {
+        if (sides, codec) != (2, 12) || block < 16 {
             return None;
         }
         let start = at + 32 + extra;
