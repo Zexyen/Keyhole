@@ -17,12 +17,15 @@ pub fn app() -> Option<PathBuf> {
     std::env::var_os("APPIMAGE").filter(|_| ours).map(PathBuf::from)
 }
 
-/// The version of the newest release if this one is older. Being offline is no reason to bother anyone.
-pub fn newer() -> Option<String> {
-    // The last update couldn't delete the exe it was running from.
+/// The last update couldn't delete the exe it was running from.
+pub fn clean_up() {
     if cfg!(windows) && let Some(app) = app() {
         let _ = fs::remove_file(app.with_extension("old"));
     }
+}
+
+/// The version of the newest release if this one is older. Being offline is no reason to bother anyone.
+pub fn newer() -> Option<String> {
     // Leads to the release's own page, which has the version in its address.
     let page = http().head(format!("{RELEASES}/latest")).call().ok()?;
     newer_than(env!("CARGO_PKG_VERSION"), page.get_uri().path())

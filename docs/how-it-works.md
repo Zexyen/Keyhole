@@ -133,7 +133,11 @@ them by the bytes of the code around them, and changes nothing if it doesn't fin
 they can scale its speed to any frame rate up to 60. The DLL makes them ask for the frame rate from the settings instead.
 Code: [`src/cutscenes.rs`](../src/cutscenes.rs)
 
-Code: [`menu/src/main.rs`](../menu/src/main.rs), [`menu/src/collections.rs`](../menu/src/collections.rs)
+"Mods" uses the manager's own code for everything it changes, in [`manager/src/mods.rs`](../manager/src/mods.rs). On Linux
+the menu runs in Wine, which renames and deletes the folder a link points at instead of the link, so it leaves linked mods
+alone.
+
+Code: [`menu/src/main.rs`](../menu/src/main.rs), [`menu/src/modlist.rs`](../menu/src/modlist.rs), [`menu/src/collections.rs`](../menu/src/collections.rs)
 
 ## Compared to OpenKH
 
