@@ -1,4 +1,4 @@
-//! Updates Keyhole from its releases on GitHub: the AppImage on Linux, the exe and its DLL on Windows.
+//! Updates Keyhole from its releases on GitHub: the AppImage on Linux, the exe and what's next to it on Windows.
 use crate::mods::{Res, at, download, http, replace, unzip};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -45,11 +45,12 @@ fn unpack(app: &Path, zip: &[u8]) -> Res<()> {
         let file = unzip(zip, name).ok().filter(|d| d.starts_with(b"MZ"));
         file.ok_or(format!("Keyhole was not updated: the download has no {name}"))
     };
-    let (dll, exe) = (get("dinput8.dll")?, get("keyhole-manager.exe")?);
+    let (dll, menu, exe) = (get("dinput8.dll")?, get("keyhole-menu.exe")?, get("keyhole-manager.exe")?);
     let (new, old) = (app.with_extension("new"), app.with_extension("old"));
     at(&new, fs::write(&new, exe))?;
-    // The DLL goes first. If the exe fails after it, this version still offers the update.
+    // The exe goes last. If one of these fails, this version still offers the update.
     replace(&app.with_file_name("dinput8.dll"), &dll)?;
+    replace(&app.with_file_name("keyhole-menu.exe"), &menu)?;
     // Windows lets a running exe be renamed, but not replaced or deleted.
     at(app, fs::rename(app, &old))?;
     at(app, fs::rename(&new, app)).inspect_err(|_| {
@@ -84,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn a_windows_update_replaces_the_exe_and_its_dll() {
+    fn a_windows_update_replaces_everything() {
         let zip = |files: &[(&str, &str)]| {
             let mut out = Vec::new();
             for (name, data) in files {
@@ -104,8 +105,9 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         // The exe keeps the name the person gave it.
         let (app, dll) = (dir.join("My Keyhole.exe"), dir.join("dinput8.dll"));
+        let menu = dir.join("keyhole-menu.exe");
         fs::write(&app, "old").unwrap();
-        let good = zip(&[("LICENSE", "text"), ("dinput8.dll", "MZ dll"), ("keyhole-manager.exe", "MZ exe")]);
+        let good = zip(&[("LICENSE", "text"), ("dinput8.dll", "MZ dll"), ("keyhole-menu.exe", "MZ menu"), ("keyhole-manager.exe", "MZ exe")]);
         let bad = [b"<html>not found</html>".to_vec(), zip(&[("dinput8.dll", "MZ dll")]), good[..good.len() - 4].to_vec()];
         for bad in bad {
             assert!(unpack(&app, &bad).is_err());
@@ -115,6 +117,7 @@ mod tests {
         for _ in 0..2 {
             unpack(&app, &good).unwrap();
             assert!(fs::read(&app).unwrap() == b"MZ exe" && fs::read(&dll).unwrap() == b"MZ dll");
+            assert_eq!(fs::read(&menu).unwrap(), b"MZ menu");
         }
         fs::remove_dir_all(&dir).unwrap();
     }

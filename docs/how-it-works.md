@@ -85,6 +85,41 @@ exe when a mod's image no longer fits the size the game has for it.
 A recipe that fails is skipped. If a file can't be built, the game gets the original. Both are written to
 `keyhole.log` in the game folder.
 
+## The game menu
+
+Steam starts `KINGDOM HEARTS HD 1.5+2.5 ReMIX.exe`, which has no window. It starts the menu,
+`KINGDOM HEARTS HD 1.5+2.5 Launcher.exe`, and waits for it to close. Before that the menu writes a number into 4 bytes of
+shared memory called `Mare_mem`, which says what to start next. The games do the same when you quit them.
+
+| Number | What starts next |
+| --- | --- |
+| 0 | The menu, with `-reboot=true` to skip the logos |
+| 1 | Kingdom Hearts, with `-reboot=true` when it comes from itself or the theater |
+| 2 | Re:Chain of Memories |
+| 3 | Kingdom Hearts II |
+| 4 | Birth by Sleep |
+| 10 | The theater of Kingdom Hearts |
+| 256, or nothing written | Nothing, the collection closes |
+
+HD 2.8 works the same way with other names: `KINGDOM HEARTS HD 2.8 Final Chapter Prologue.exe` starts
+`KINGDOM HEARTS HD 2.8 Launcher.exe`, and the memory is called `rebellis_mem`. 1 is Dream Drop Distance and 2 is 0.2 Birth
+by Sleep.
+
+Keyhole's menu takes the place of the second exe and writes the same numbers, so the rest doesn't notice. For the movies
+it starts the original menu and waits for it, and that one writes the number.
+
+A game from the other collection can't be started like that, as it's another game to Steam. The menu writes which one it is
+to `keyhole-menu-start.txt` in the folder of the other collection, and opens `steam://rungameid/` with its number. The menu
+there finds the file, deletes it and starts the game without showing itself. Changed settings are passed on in
+`keyhole-menu-settings.txt`.
+
+The covers, button icons and sounds come out of `Image/Mare.pkg` and `Image/Launcher28.pkg`, which have the same format as
+the games' archives. The settings are in `config1525.dat` and `config28.dat`, in the folder of your Steam account under
+`Documents/My Games`. Keyhole only changes the two bytes of the setting you change, and leaves the file alone if it isn't
+the version it knows. The places of the settings in it are in [`menu/src/settings.rs`](../menu/src/settings.rs).
+
+Code: [`menu/src/main.rs`](../menu/src/main.rs), [`menu/src/collections.rs`](../menu/src/collections.rs)
+
 ## Compared to OpenKH
 
 OpenKH's mod manager normally works in three steps: it extracts the game's files to disk, builds your mods into a `mod`

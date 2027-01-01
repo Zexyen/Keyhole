@@ -54,8 +54,8 @@ Download it from the [releases](https://github.com/Zexyen/Keyhole/releases):
 
 - **Linux:** make `Keyhole-x86_64.AppImage` executable and run it. The DLL is inside.
 - **Windows:** extract all of `Keyhole-x86_64-windows.zip` to a folder of its own and run `keyhole-manager.exe`. Keep
-  `dinput8.dll` next to it, as that's what "Set up" copies into the game folder. The exe isn't signed, so Windows may
-  warn about it the first time.
+  `dinput8.dll` and `keyhole-menu.exe` next to it, as those are what it copies into the game folder. The exe isn't
+  signed, so Windows may warn about it the first time.
 
 The Windows version has only been tried in Wine so far, not on a real Windows PC.
 
@@ -69,6 +69,8 @@ is in a separate Steam release, so it has its own game folder and needs its own 
 - If a mod that is on has Lua scripts, "Set up" also downloads
   [LuaBackend](https://github.com/Sirius902/LuaBackend) and configures it. An existing
   `LuaBackend.toml` is kept.
+- "Replace the slow game menus with Keyhole's", next to "Set up" and in the settings, installs
+  [a smaller menu](#game-menu) in both collections. It's off until you turn it on.
 - Mods install from GitHub as `author/repository`. Git is built in.
 - The top of the list wins, like in OpenKH. The order is saved in `order.txt` next to the mods, last line wins.
 - A mod that says it's for another game isn't installed. Many don't say, so pick the right game first.
@@ -93,9 +95,9 @@ game from Steam.
 To also have mods when you start the game from Steam on Linux, paste the launch option the manager shows. Windows
 doesn't need one.
 
-The manager looks for a new version when it starts. "Update Keyhole" downloads it, replaces the AppImage, or the exe
-and `dinput8.dll` next to it on Windows, and restarts. If "Set up" shows up after that, select it to update the DLL in
-the game folder too. On Linux only the AppImage updates itself, other builds don't.
+The manager looks for a new version when it starts. "Update Keyhole" downloads it, replaces the AppImage, or the exe,
+`dinput8.dll` and `keyhole-menu.exe` on Windows, and restarts. If "Set up" shows up after that, select it to update the
+files in the game folder too. On Linux only the AppImage updates itself, other builds don't.
 
 On screens up to 800 lines, like the Steam Deck's, it uses larger controls for touch. Larger screens get a
 denser list with the icons in it.
@@ -109,6 +111,34 @@ Linux without KDE, "System" is dark.
 It also works with a controller: D-pad or left stick to move, A to select, B to go back. On a Steam Deck,
 add the manager to Steam as a non-Steam game so Steam passes the controls on. Selecting a text field
 opens the on-screen keyboard, or press Steam + X.
+
+## Game menu
+
+When you start HD 1.5+2.5 ReMIX or HD 2.8 Final Chapter Prologue from Steam, it first shows a menu to choose a game from.
+That menu is a whole copy of the game's engine, so it's slow to open. Keyhole's menu lists the games with the cover of the
+selected one next to them, and remembers the last one you started. The covers, button icons and sounds are the original
+menu's, read from your game folder. On one Linux PC the original of HD 1.5+2.5 took about 28 seconds to show its list
+without skipping the logos, and Keyhole's took about 2.
+
+If you have both collections, either one shows the games of both. When you pick a game from the other collection, Steam
+starts that one and the game opens right away. That way Steam still syncs its saves, and on Linux it uses the right Proton
+prefix. Both have to be in the same Steam library for this.
+
+It works with a keyboard, a mouse and controllers that Windows or Steam Input treats as an Xbox controller, and shows the
+buttons of the one you used last. Quitting a game to the menu brings you back to it. The movies (358/2 Days, Re:coded and
+χ Back Cover), the credits, the key bindings and the button calibration are part of the original menus, so picking one of
+those opens the original.
+
+"Settings" changes the display, sound and controller settings that the games share. A change is saved right away and
+counts from the next game you start. Each collection has its own settings, so what you change is also passed on to the
+other one, the next time that one starts. Settings you don't touch stay different if they were. The menu plays the
+original's sounds, as loud as "Master volume" and "Sound effects" are set.
+
+- It's only for the Steam versions, not for Epic.
+- The originals are kept in the game folders with `.original.exe` at the end of their name. Don't delete them, as
+  turning the option off puts them back.
+- Steam puts the original back when it updates or verifies the game. The manager then shows "Set up" for the games in that
+  collection, which installs Keyhole's again.
 
 ## Install by hand
 
@@ -180,7 +210,7 @@ On Linux the manager needs the libudev headers. The Windows version is built wit
     appimage/build.sh    # the AppImage and the Windows zip in target, needs Docker, appimagetool and zip
     KEYHOLE_GAME=<game folder> KEYHOLE_NAMES=<file with one path per line> cargo test --release -- --ignored
 
-To release, raise the version in both `Cargo.toml` files and attach the AppImage and the Windows zip to a GitHub
+To release, raise the version in all three `Cargo.toml` files and attach the AppImage and the Windows zip to a GitHub
 release tagged `v<version>`. Keep their names, as the updater downloads them by name. It compares the tag with its own
 version.
 
