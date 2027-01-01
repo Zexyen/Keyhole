@@ -1,5 +1,6 @@
 //! The settings all games of a collection share, which both collections keep in the same way. They read the file again each time one starts.
 use crate::{collections, replace};
+use dinput8::plugins::{set_ultrawide, ultrawide};
 use std::path::{Path, PathBuf};
 
 pub enum Kind {
@@ -11,6 +12,8 @@ pub enum Kind {
     Speed,
     /// Two numbers next to each other.
     Size,
+    /// Keyhole's own mod. It's not in the file, so it has no place there.
+    Ultrawide,
 }
 
 pub struct Setting {
@@ -36,9 +39,10 @@ const BORDERLESS: i16 = 1;
 const WINDOWED: i16 = 2;
 
 /// Found in the original's own code for its defaults, and by changing the file and looking at what the original shows.
-pub const SETTINGS: [Setting; 15] = [
+pub const SETTINGS: [Setting; 16] = [
     setting("Screen mode", MODE, Kind::List(&[("Fullscreen", 0), ("Borderless", BORDERLESS), ("Windowed", WINDOWED)])),
     setting("Resolution", SIZE, Kind::Size),
+    setting("Ultrawide", 0, Kind::Ultrawide),
     setting("Frame rate", 0x1e, Kind::List(&[("30", 0), ("60", 1), ("120", 2), ("Unlocked", 3)])),
     setting("V-Sync", 0x22, Kind::List(&[("Off", 0), ("On", 1)])),
     setting("Brightness", 0x20, Kind::Number(-50, 50)),
@@ -56,6 +60,8 @@ pub const SETTINGS: [Setting; 15] = [
 
 pub struct Config {
     path: PathBuf,
+    /// The game folder.
+    here: PathBuf,
     data: Vec<u8>,
     /// What the screen can show, from small to large.
     sizes: Vec<(i16, i16)>,
@@ -66,19 +72,19 @@ pub struct Config {
 
 impl Config {
     /// Nothing if the file isn't there yet, or isn't the version this knows.
-    pub fn open(path: PathBuf, mut sizes: Vec<(i16, i16)>, screen: (i16, i16)) -> Option<Self> {
+    pub fn open(path: PathBuf, here: PathBuf, mut sizes: Vec<(i16, i16)>, screen: (i16, i16)) -> Option<Self> {
         let data = std::fs::read(&path).ok()?;
         // The list of what a screen can show doesn't always have the size it's using.
         sizes.push(screen);
         sizes.retain(|s| s.0 >= 1280 && s.1 >= 720);
         sizes.sort();
         sizes.dedup();
-        (data.len() == 508 && data.starts_with(b"SET-\x08\0\0\0\xfc\x01\0\0")).then_some(Self { path, data, sizes, screen, other: None })
+        (data.len() == 508 && data.starts_with(b"SET-\x08\0\0\0\xfc\x01\0\0")).then_some(Self { path, here, data, sizes, screen, other: None })
     }
 
     /// Takes over what was changed in the other collection's menu.
     pub fn update(&mut self, here: &Path) -> Result<(), String> {
-        let known = |at: &usize| SETTINGS.iter().any(|s| s.at == *at) || *at == SIZE + 2;
+        let known = |at: &usize| SETTINGS.iter().any(|s| s.at == *at && !matches!(s.kind, Kind::Ultrawide)) || *at == SIZE + 2;
         let before = self.data.clone();
         for (at, value) in collections::read_changes(here).into_iter().filter(|(at, _)| known(at)) {
             self.set(at, value);
@@ -135,6 +141,7 @@ impl Config {
             Kind::Speed => format!("{:.1}", 1.0 + now as f32 / 10.0),
             Kind::Size if self.get(MODE) == BORDERLESS => "Same as the screen".into(),
             Kind::Size => format!("{now} x {}", self.get(of.at + 2)),
+            Kind::Ultrawide => if ultrawide(&self.here) { "On, except Re:CoM" } else { "Off" }.into(),
         }
     }
 
@@ -149,6 +156,13 @@ impl Config {
             Kind::Number(..) if of.at == STRENGTH && self.get(FILTER) == 0 => (),
             Kind::Number(low, high) => self.set(of.at, now.saturating_add(step).clamp(low, high)),
             Kind::Speed => self.set(of.at, now.saturating_add(step).clamp(0, 40)),
+            Kind::Ultrawide => {
+                let on = !ultrawide(&self.here);
+                for folder in [&self.here].into_iter().chain(&self.other) {
+                    set_ultrawide(folder, on).map_err(|e| format!("The setting was not saved: {}: {e}", folder.display()))?;
+                }
+                return Ok(true);
+            }
             Kind::Size if self.get(MODE) == BORDERLESS => (),
             Kind::Size => {
                 let choices = self.choices();
@@ -200,7 +214,9 @@ mod tests {
         }
         std::fs::write(&path, &file).unwrap();
         let sizes = vec![(1920, 1080), (1280, 720), (1920, 1080), (640, 480)];
-        let open = || Config::open(path.clone(), sizes.clone(), (3440, 1440));
+        let home = path.with_extension("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let open = || Config::open(path.clone(), home.clone(), sizes.clone(), (3440, 1440));
         let by = |name: &str| SETTINGS.iter().find(|s| s.name == name).unwrap();
         let mut c = open().unwrap();
         assert_eq!(c.volume(), 0.5);
@@ -233,12 +249,20 @@ mod tests {
         c.other = Some(here.clone());
         c.change(by("Music"), true).unwrap();
         c.change(by("Screen mode"), true).unwrap();
+        // This one isn't in the file, so it's turned on in the other collection right away.
+        let saved = std::fs::read(&path).unwrap();
+        assert_eq!(c.value(by("Ultrawide")), "Off");
+        assert_eq!(c.change(by("Ultrawide"), true), Ok(true));
+        assert!(c.value(by("Ultrawide")).starts_with("On") && ultrawide(&home) && ultrawide(&here));
+        c.change(by("Ultrawide"), false).unwrap();
+        assert!(!ultrawide(&home) && !ultrawide(&here) && std::fs::read(&path).unwrap() == saved);
+        std::fs::remove_dir_all(&home).unwrap();
         let passed = collections::read_changes(&here);
         assert!(passed.contains_key(&MODE) && passed.contains_key(&0x2a) && passed.len() < 5, "{passed:?}");
         let theirs = path.with_extension("theirs");
         std::fs::write(&theirs, &file).unwrap();
-        collections::leave_changes(&here, &[(0x100, 7), (9999, 7)]).unwrap();
-        let mut o = Config::open(theirs.clone(), sizes.clone(), (3440, 1440)).unwrap();
+        collections::leave_changes(&here, &[(0, 7), (0x100, 7), (9999, 7)]).unwrap();
+        let mut o = Config::open(theirs.clone(), here.clone(), sizes.clone(), (3440, 1440)).unwrap();
         o.update(&here).unwrap();
         for name in ["Music", "Screen mode", "Resolution"] {
             assert_eq!(o.value(by(name)), c.value(by(name)));

@@ -117,6 +117,8 @@ The covers, button icons and sounds come out of `Image/Mare.pkg` and `Image/Laun
 the games' archives. The settings are in `config1525.dat` and `config28.dat`, in the folder of your Steam account under
 `Documents/My Games`. Keyhole only changes the two bytes of the setting you change, and leaves the file alone if it isn't
 the version it knows. The places of the settings in it are in [`menu/src/settings.rs`](../menu/src/settings.rs).
+"Ultrawide" isn't the game's setting, so it's not in that file. It's on while `keyhole-ultrawide.txt` is in the game
+folder, and the DLL then loads the mod that's built into it as a plugin.
 
 Code: [`menu/src/main.rs`](../menu/src/main.rs), [`menu/src/collections.rs`](../menu/src/collections.rs)
 

@@ -20,7 +20,7 @@ pub fn config(collection: &Collection, game: &Path, screen: (i16, i16)) -> Optio
         let id = steam_id(game)?.to_string();
         found.retain(|p| p.ends_with(&id));
     }
-    Config::open(found.pop()?.join(collection.config), sizes(), screen)
+    Config::open(found.pop()?.join(collection.config), game.into(), sizes(), screen)
 }
 
 fn documents() -> Option<PathBuf> {
