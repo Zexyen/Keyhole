@@ -20,7 +20,7 @@ use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, OpenFile
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_LEFT, VK_RIGHT, VK_SPACE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE};
 use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -519,12 +519,17 @@ fn key(window: HWND, msg: &MSG) -> bool {
     if msg.message != WM_KEYDOWN {
         return false;
     }
+    const S: u16 = b'S' as u16;
+    // This bit means the key was already down.
+    let held = msg.lParam & 1 << 30 != 0;
     match msg.wParam as u16 {
+        // Holding Escape in the settings would go back and then quit, as it repeats in the list behind them.
+        VK_ESCAPE | VK_RETURN | VK_SPACE | S if held => (),
         VK_LEFT if settings => change(window, false),
         VK_RIGHT if settings => change(window, true),
         // Otherwise it would be a click, which goes by where the mouse is.
         VK_SPACE => pick(window),
-        k if k == b'S' as u16 && !settings => open_settings(window),
+        S if !settings => open_settings(window),
         _ => return false,
     }
     true
