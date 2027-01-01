@@ -12,8 +12,8 @@ pub enum Kind {
     Speed,
     /// Two numbers next to each other.
     Size,
-    /// One of Keyhole's own, and what to call it when it's on. It's not in the file, so it has no place there.
-    Own(&'static str, &'static str),
+    /// One of Keyhole's own. It's not in the file, so it has no place there.
+    Own(&'static str),
 }
 
 pub struct Setting {
@@ -43,8 +43,8 @@ const WINDOWED: i16 = 2;
 pub const SETTINGS: [Setting; 17] = [
     setting("Screen mode", MODE, Kind::List(&[("Fullscreen", 0), ("Borderless", BORDERLESS), ("Windowed", WINDOWED)])),
     setting("Resolution", SIZE, Kind::Size),
-    setting("Ultrawide", 0, Kind::Own(ULTRAWIDE, "On, except Re:CoM")),
-    setting("Skip intros", 0, Kind::Own(SKIP_INTROS, "On")),
+    setting("Ultrawide", 0, Kind::Own(ULTRAWIDE)),
+    setting("Skip intros", 0, Kind::Own(SKIP_INTROS)),
     setting("Frame rate", 0x1e, Kind::List(&[("30", 0), ("60", 1), ("120", 2), ("Unlocked", 3)])),
     setting("V-Sync", 0x22, Kind::List(&[("Off", 0), ("On", 1)])),
     setting("Brightness", 0x20, Kind::Number(-50, 50)),
@@ -152,7 +152,7 @@ impl Config {
             Kind::Speed => format!("{:.1}", 1.0 + now as f32 / 10.0),
             Kind::Size if self.get(MODE) == BORDERLESS => "Same as the screen".into(),
             Kind::Size => format!("{now} x {}", self.get(of.at + 2)),
-            Kind::Own(file, on) => if is_on(&self.here, file) { on } else { "Off" }.into(),
+            Kind::Own(file) => if is_on(&self.here, file) { "On" } else { "Off" }.into(),
         }
     }
 
@@ -167,7 +167,7 @@ impl Config {
             Kind::Number(..) if of.at == STRENGTH && self.get(FILTER) == 0 => (),
             Kind::Number(low, high) => self.set(of.at, now.saturating_add(step).clamp(low, high)),
             Kind::Speed => self.set(of.at, now.saturating_add(step).clamp(0, 40)),
-            Kind::Own(file, _) => {
+            Kind::Own(file) => {
                 let on = !is_on(&self.here, file);
                 for folder in [&self.here].into_iter().chain(&self.other) {
                     turn(folder, file, on).map_err(|e| format!("The setting was not saved: {}: {e}", folder.display()))?;
