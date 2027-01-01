@@ -1,0 +1,719 @@
+//! The window. What it shows is drawn as one picture, and ordinary buttons on top of it show their part of that, so the
+//! keyboard, the mouse and screen readers work with it.
+use crate::art::{self, Art, Frame};
+use crate::collections::{self, COLLECTIONS, ITEMS, Item, ORIGINAL, QUIT};
+use crate::pad::{DOWN, LEFT, Pad, Press, RIGHT, UP};
+use crate::settings::{Config, SETTINGS};
+use crate::sound::{self, Sound, Sounds};
+use crate::places;
+use dinput8::pkg::Archives;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::ptr::{null, null_mut};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
+use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, OpenFileMappingW};
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
+use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_LEFT, VK_RIGHT, VK_SPACE};
+use windows_sys::Win32::UI::Input::XboxController::{XINPUT_STATE, XInputGetState};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use windows_sys::w;
+
+// Colors are 0xRRGGBB.
+const PANEL: u32 = 0x080a12;
+const TEXT: u32 = 0xd4d8e2;
+const BRIGHT: u32 = 0xffffff;
+const QUIET: u32 = 0x9299aa;
+/// The id of the first item's button. Windows uses 1 for Enter and 2 for Escape.
+const FIRST: i32 = 100;
+/// The same for the settings.
+const FIRST_SETTING: i32 = 200;
+/// Two more lines after the settings.
+const BINDINGS: usize = SETTINGS.len();
+const BACK: usize = BINDINGS + 1;
+/// How wide the value of a setting is, with its arrows.
+const VALUE: f32 = 210.0;
+
+// Where the icons are on their sheet: confirm and cancel for each kind of controller, and its left button.
+const PAD_ICONS: [[(usize, usize); 3]; 3] =
+    [[(65, 19), (11, 19), (173, 19)], [(405, 19), (351, 19), (513, 19)], [(745, 19), (692, 19), (852, 19)]];
+const PAD_SIDES: [(usize, usize); 3] = [(75, 217), (416, 217), (755, 217)];
+const ENTER: (usize, usize) = (765, 665);
+const ESCAPE: (usize, usize) = (711, 797);
+const KEY_S: (usize, usize) = (117, 599);
+const KEY_LEFT: (usize, usize) = (657, 665);
+const KEY_RIGHT: (usize, usize) = (711, 665);
+
+/// The place of the picked item, or less than 0.
+static CHOICE: AtomicI32 = AtomicI32::new(-1);
+static PAD: Mutex<Pad> = Mutex::new(Pad::new());
+thread_local! {
+    static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
+}
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+fn mix(a: u32, b: u32, part: f32) -> u32 {
+    let one = |shift: u32| {
+        let (a, b) = ((a >> shift & 255) as f32, (b >> shift & 255) as f32);
+        ((a + (b - a) * part) as u32) << shift
+    };
+    one(16) | one(8) | one(0)
+}
+
+pub fn error(text: &str) {
+    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), w!("Keyhole"), MB_ICONERROR) };
+}
+
+/// Only there when the collection started this menu.
+pub fn shared_memory(name: &str) -> Option<HANDLE> {
+    let memory = unsafe { OpenFileMappingW(FILE_MAP_WRITE, 0, wide(name).as_ptr()) };
+    (!memory.is_null()).then_some(memory)
+}
+
+pub fn write(memory: HANDLE, code: i32) {
+    unsafe {
+        let view = MapViewOfFile(memory, FILE_MAP_WRITE, 0, 0, 4).Value.cast::<i32>();
+        if view.is_null() {
+            return error("The game did not start: the collection's shared memory can't be opened");
+        }
+        view.write_volatile(code);
+    }
+}
+
+/// Opens a link, which on Linux reaches Steam through Proton.
+pub fn open(link: &str) -> Result<(), String> {
+    let result = unsafe { ShellExecuteW(null_mut(), w!("open"), wide(link).as_ptr(), null(), null(), SW_SHOW) } as usize;
+    // Anything up to 32 is an error.
+    if result > 32 { Ok(()) } else { Err(format!("Steam can't be reached (error {result})")) }
+}
+
+fn screen() -> (i32, i32) {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    }
+}
+
+fn settings(home: usize, here: &Path, (width, height): (i32, i32)) -> Option<Config> {
+    let mut config = places::config(&COLLECTIONS[home], here, (width as i16, height as i16))?;
+    if let Err(e) = config.update(here) {
+        error(&e);
+    }
+    Some(config)
+}
+
+/// For a game that starts without showing the menu.
+pub fn update_settings(home: usize, here: &Path) {
+    settings(home, here, screen());
+}
+
+/// Everything the window shows.
+struct View {
+    /// Which items there are, with how far down they are.
+    rows: Vec<(usize, f32)>,
+    headings: Vec<(&'static str, f32)>,
+    row: f32,
+    width: usize,
+    height: usize,
+    /// Pixels in one unit. The layout is 720 units high, or less on a screen that isn't wide.
+    unit: f32,
+    dc: HDC,
+    pixels: *mut u32,
+    /// The original menus' files, for each of the collections.
+    archives: [Option<Archives>; 2],
+    /// The game whose cover is showing. It stays for the items that have none.
+    game: &'static Item,
+    art: Option<Art>,
+    icons: Option<Art>,
+    config: Option<Config>,
+    sounds: Option<Sounds>,
+    /// What is playing, as Windows reads it from here until it's done.
+    playing: Vec<u8>,
+    /// The id of the button that is drawn as selected.
+    selected: i32,
+    /// A controller was used last, so show its buttons.
+    pad: bool,
+}
+
+/// Where the button with this id is in its list, and whether that's the list of settings.
+fn line(id: i32) -> (bool, usize) {
+    if id >= FIRST_SETTING { (true, (id - FIRST_SETTING) as usize) } else { (false, (id - FIRST).max(0) as usize) }
+}
+
+impl View {
+    fn new(home: usize, here: &Path, other: Option<PathBuf>, width: usize, height: usize) -> Option<Self> {
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            let mut info: BITMAPINFO = std::mem::zeroed();
+            info.bmiHeader = BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width as i32,
+                // Less than 0 puts the first line at the top.
+                biHeight: -(height as i32),
+                biPlanes: 1,
+                biBitCount: 32,
+                ..std::mem::zeroed()
+            };
+            let mut pixels = null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, null_mut(), 0);
+            if bitmap.is_null() {
+                return None;
+            }
+            SelectObject(dc, bitmap);
+            SetBkMode(dc, TRANSPARENT as _);
+            let unit = (height as f32 / 720.0).min(width as f32 / 1100.0);
+            let folders = [0, 1].map(|i| if i == home { Some(here) } else { other.as_deref() });
+            let archives = [0, 1].map(|i| art::open(folders[i]?, COLLECTIONS[i].archive));
+            let (rows, headings, row) = lay_out(|i| i.home.is_none_or(|h| folders[h].is_some()));
+            let mut config = settings(home, here, (width as i32, height as i32));
+            if let Some(config) = &mut config {
+                config.other = other.clone();
+            }
+            Some(Self {
+                rows,
+                headings,
+                row,
+                width,
+                height,
+                unit,
+                dc,
+                pixels: pixels.cast(),
+                icons: archives[home].as_ref().and_then(art::icons),
+                sounds: archives[home].as_ref().and_then(sound::read),
+                archives,
+                game: &ITEMS[0],
+                art: None,
+                config,
+                playing: vec![],
+                selected: FIRST,
+                pad: buttons().is_some(),
+            })
+        }
+    }
+
+    fn px(&self, units: f32) -> i32 {
+        (units * self.unit).round() as i32
+    }
+
+    /// Which part of a game's picture to show, and the width left for the list.
+    fn split(&self, game: &Item) -> ((usize, usize), usize) {
+        let left = |part: usize, frame: &Frame| self.width.saturating_sub(self.height * part / frame.height);
+        // A screen that is wide enough gets the whole picture, the others only the cover in it. It's the same for every
+        // game, so the list doesn't jump.
+        let wide = COLLECTIONS.iter().all(|c| left(c.frame.width, &c.frame) * 100 >= self.width * 35);
+        let frame = &COLLECTIONS[game.home.unwrap_or(0)].frame;
+        let from = game.cover.as_ref().map_or(0, |c| c.from);
+        let part = if wide { (0, frame.width) } else { (from, frame.cover) };
+        (part, left(part.1, frame))
+    }
+
+    /// Where a button goes.
+    fn place(&self, id: i32) -> RECT {
+        let (y, height) = match line(id) {
+            (false, i) => (self.rows.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1), self.row - 2.0),
+            (true, i) => {
+                let gap = [7, 11, BINDINGS].iter().filter(|start| i >= **start).count();
+                (108.0 + 27.0 * i as f32 + [0.0, 29.0, 58.0, 72.0][gap], 26.0)
+            }
+        };
+        let right = self.px(700.0).min(self.split(&ITEMS[0]).1 as i32 - self.px(24.0));
+        RECT { left: self.px(38.0), top: self.px(y), right, bottom: self.px(y + height) }
+    }
+
+    fn play(&mut self, sound: Sound, wait: bool) {
+        // The games are quiet too when their sound effects are turned off.
+        let volume = self.config.as_ref().map_or(1.0, Config::volume);
+        let Some(wav) = self.sounds.as_ref().filter(|_| volume > 0.0).and_then(|s| s.wav(sound, volume)) else { return };
+        unsafe {
+            // It has to let go of the last one before that can be replaced.
+            PlaySoundW(null(), null_mut(), 0);
+            self.playing = wav;
+            PlaySoundW(self.playing.as_ptr().cast(), null_mut(), SND_MEMORY | SND_NODEFAULT | if wait { SND_SYNC } else { SND_ASYNC });
+        }
+    }
+
+    /// The name of a button and what's on its right.
+    fn label(&self, id: i32) -> (&'static str, String) {
+        match line(id) {
+            (false, i) => (ITEMS[i].title, ITEMS[i].note.into()),
+            (true, BINDINGS) => ("Key bindings and calibration", "Original menu".into()),
+            (true, BACK) => ("Back", String::new()),
+            (true, i) => (SETTINGS[i].name, self.config.as_ref().map_or(String::new(), |c| c.value(&SETTINGS[i]))),
+        }
+    }
+
+    fn canvas(&mut self) -> &mut [u32] {
+        unsafe {
+            // Windows may still be drawing text.
+            GdiFlush();
+            std::slice::from_raw_parts_mut(self.pixels, self.width * self.height)
+        }
+    }
+
+    fn text(&self, text: &str, place: RECT, size: f32, weight: i32, color: u32, align: u32) -> i32 {
+        unsafe {
+            let (charset, quality) = (DEFAULT_CHARSET as _, ANTIALIASED_QUALITY as _);
+            // Wine has no Segoe UI, it would show a serif font.
+            let font = CreateFontW(-self.px(size), 0, 0, 0, weight, 0, 0, 0, charset, 0, 0, quality, 0, w!("Arial"));
+            let old = SelectObject(self.dc, font);
+            SetTextColor(self.dc, color.swap_bytes() >> 8);
+            let (text, mut place) = (wide(text), place);
+            let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+            DrawTextW(self.dc, text.as_ptr(), -1, &mut place, flags | align | DT_END_ELLIPSIS);
+            DrawTextW(self.dc, text.as_ptr(), -1, &mut place, flags | DT_CALCRECT);
+            SelectObject(self.dc, old);
+            DeleteObject(font);
+            place.right
+        }
+    }
+
+    /// Buttons and what they do. Returns where the next ones can go.
+    fn hint(&mut self, mut x: i32, icons: &[(usize, usize)], name: &str, does: &str) -> i32 {
+        let (y, size, width) = (self.px(672.0), self.px(26.0), self.width);
+        let sheet = self.icons.take();
+        let place = |left, right| RECT { left, top: y - size / 2, right, bottom: y + size / 2 };
+        if let Some(sheet) = &sheet {
+            for from in icons {
+                sheet.icon(*from, self.canvas(), width, x as usize, (y - size / 2) as usize, size as usize);
+                x += size + self.px(3.0);
+            }
+        } else {
+            x = self.text(name, place(x, width as i32), 15.0, 700, BRIGHT, DT_LEFT);
+        }
+        self.icons = sheet;
+        self.text(does, place(x + self.px(6.0), width as i32), 15.0, 400, TEXT, DT_LEFT) + self.px(22.0)
+    }
+
+    fn hints(&mut self, settings: bool) {
+        let (kind, swapped) = self.config.as_ref().map_or((0, false), |c| (c.icons(), c.swapped()));
+        let [mut confirm, mut cancel, open] = PAD_ICONS[kind].map(|i| [i]);
+        if swapped {
+            (confirm, cancel) = (cancel, confirm);
+        }
+        // What each one is called when there are no icons.
+        let mut names = [["A", "B"], ["Enter", "Esc"]][usize::from(!self.pad)];
+        if swapped && self.pad {
+            names.reverse();
+        }
+        let keys = [ENTER, ESCAPE, KEY_S].map(|i| [i]);
+        let [confirm, cancel, open] = if self.pad { [confirm, cancel, open] } else { keys };
+        let mut x = self.px(38.0);
+        if settings {
+            let (sides, name): (&[_], _) = if self.pad { (&[PAD_SIDES[kind]], "Left/Right") } else { (&[KEY_LEFT, KEY_RIGHT], "Left/Right") };
+            x = self.hint(x, sides, name, "Change");
+            self.hint(x, &cancel, names[1], "Back");
+        } else {
+            x = self.hint(x, &confirm, names[0], "Play");
+            if self.config.is_some() {
+                x = self.hint(x, &open, if self.pad { "X" } else { "S" }, "Settings");
+            }
+            self.hint(x, &cancel, names[1], "Quit");
+        }
+    }
+
+    fn draw(&mut self, selected: i32) {
+        self.selected = selected;
+        let (settings, item) = line(selected);
+        let game = ITEMS.get(item).filter(|i| !settings && i.cover.is_some());
+        if let Some(game) = game.filter(|g| self.art.is_none() || !std::ptr::eq(self.game, *g)) {
+            self.game = game;
+            let read = |home: usize| art::cover(self.archives[home].as_ref()?, game.cover.as_ref()?.name, &COLLECTIONS[home].frame);
+            self.art = game.home.and_then(read);
+        }
+        let accent = self.game.cover.as_ref().map_or(BRIGHT, |c| c.color);
+        let (width, height, (part, panel)) = (self.width, self.height, self.split(self.game));
+        let (bar, edge) = (self.place(selected), self.px(2.0).max(1) as usize);
+        let (art, frame) = (self.art.take(), &COLLECTIONS[self.game.home.unwrap_or(0)].frame);
+        let canvas = self.canvas();
+        for (y, row) in canvas.chunks_exact_mut(width).enumerate() {
+            // A little of the game's color comes up from the bottom.
+            row.fill(mix(PANEL, accent, 0.10 * y as f32 / height as f32));
+            if (bar.top..bar.bottom).contains(&(y as i32)) {
+                let (left, right) = (bar.left as usize, bar.right as usize);
+                for (x, pixel) in row.iter_mut().enumerate().take(right).skip(left) {
+                    *pixel = mix(*pixel, accent, 0.30 * (right - x) as f32 / (right - left) as f32);
+                }
+                row[left..left + 2 * edge].fill(accent);
+            }
+        }
+        if let Some(art) = &art {
+            art.draw(frame, part, canvas, width, panel, width - panel);
+            for row in canvas.chunks_exact_mut(width) {
+                row[panel..panel + edge].fill(accent);
+            }
+        }
+        self.art = art;
+
+        let right = self.place(FIRST).right;
+        let at = |v: &Self, y: f32, h: f32| RECT { left: v.px(38.0), top: v.px(y), right, bottom: v.px(y + h) };
+        self.text(if settings { "Settings" } else { "KINGDOM HEARTS" }, at(self, 30.0, 38.0), 30.0, 700, BRIGHT, DT_LEFT);
+        let (headings, size, note) = if settings {
+            (vec![("Display", 84.0), ("Sound", 302.0), ("Controls", 439.0)], 16.0, 16.0)
+        } else {
+            (self.headings.clone(), if self.row < 40.0 { 19.0 } else { 22.0 }, 14.0)
+        };
+        for (heading, y) in headings {
+            self.text(heading, at(self, y, 22.0), 13.0, 700, accent, DT_LEFT);
+        }
+        for id in self.ids(settings) {
+            let i = line(id).1;
+            let (mut place, on, (title, value)) = (self.place(id), id == selected, self.label(id));
+            place.left += self.px(if on { 24.0 } else { 14.0 });
+            place.right -= self.px(14.0);
+            let (color, weight) = if on { (BRIGHT, 700) } else { (TEXT, 400) };
+            self.text(title, place, size, weight, color, DT_LEFT);
+            if settings && i < BINDINGS {
+                let box_ = RECT { left: place.right - self.px(VALUE), ..place };
+                self.text(&value, box_, note, weight, color, DT_CENTER);
+                if on {
+                    self.text("\u{2039}", box_, 22.0, 700, accent, DT_LEFT);
+                    self.text("\u{203a}", box_, 22.0, 700, accent, DT_RIGHT);
+                }
+            } else {
+                self.text(&value, place, note, 400, if on { TEXT } else { QUIET }, DT_RIGHT);
+            }
+        }
+        self.hints(settings);
+    }
+
+    /// The buttons of one of the two lists.
+    fn ids(&self, settings: bool) -> Vec<i32> {
+        if !settings {
+            return self.rows.iter().map(|r| FIRST + r.0 as i32).collect();
+        }
+        let count = if self.config.is_some() { BACK as i32 + 1 } else { 0 };
+        (FIRST_SETTING..FIRST_SETTING + count).collect()
+    }
+
+    /// Copies a part of the picture to the same place in the window.
+    fn show(&self, to: HDC, x: i32, y: i32, part: RECT) {
+        unsafe { BitBlt(to, part.left, part.top, part.right - part.left, part.bottom - part.top, self.dc, x + part.left, y + part.top, SRCCOPY) };
+    }
+}
+
+/// Places the items that there are below each other, closer together when there are more.
+fn lay_out(there: impl Fn(&Item) -> bool) -> (Vec<(usize, f32)>, Vec<(&'static str, f32)>, f32) {
+    let items: Vec<_> = ITEMS.iter().enumerate().filter(|(_, i)| there(i)).collect();
+    let row = if items.len() > 9 { 35.0 } else { 46.0 };
+    let (mut rows, mut headings, mut y, mut under) = (vec![], vec![], 70.0, "");
+    for (i, item) in items {
+        if item.heading != under {
+            y += 14.0;
+            under = item.heading;
+            if !under.is_empty() {
+                headings.push((under, y));
+                y += 25.0;
+            }
+        }
+        rows.push((i, y));
+        y += row;
+    }
+    (rows, headings, row)
+}
+
+/// Shows the menu with the focus on an item, and returns the place of the one that was picked.
+pub fn choose(home: usize, here: &Path, other: Option<PathBuf>, selected: usize) -> Option<usize> {
+    unsafe {
+        // The whole screen, like the games, so it's also readable on a TV or a Steam Deck.
+        let (width, height) = screen();
+        let module = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(message),
+            hInstance: module,
+            hIcon: LoadIconW(module, 1 as _),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: w!("KeyholeMenu"),
+            ..std::mem::zeroed()
+        };
+        RegisterClassW(&class);
+        let style = WS_POPUP | WS_CLIPCHILDREN;
+        let window = CreateWindowExW(0, class.lpszClassName, w!("Kingdom Hearts"), style, 0, 0, width, height, null_mut(), null_mut(), module, null());
+        let view = View::new(home, here, other, width as usize, height as usize);
+        let (Some(mut view), false) = (view, window.is_null()) else {
+            error("The menu's window could not be opened");
+            return None;
+        };
+        let (items, settings) = (view.ids(false), view.ids(true));
+        // The last one can be from a collection that isn't there anymore.
+        let selected = Some(FIRST + selected as i32).filter(|id| items.contains(id)).unwrap_or(items[0]);
+        for id in items.iter().chain(&settings).copied() {
+            // The arrow keys move inside a group, which the first one starts. The settings are hidden until they're opened.
+            let group = if id == items[0] || id == FIRST_SETTING { WS_GROUP } else { 0 };
+            let shown = if id < FIRST_SETTING { WS_VISIBLE } else { 0 };
+            let style = WS_CHILD | shown | WS_TABSTOP | group | (BS_OWNERDRAW | BS_NOTIFY) as u32;
+            let ((title, note), p) = (view.label(id), view.place(id));
+            let name = wide(format!("{title} {note}").trim());
+            CreateWindowExW(0, w!("BUTTON"), name.as_ptr(), style, p.left, p.top, p.right - p.left, p.bottom - p.top, window, id as _, module, null());
+        }
+        // For an item without a cover, so it doesn't start with an empty screen.
+        view.draw(items[0]);
+        view.draw(selected);
+        VIEW.set(Some(view));
+        SetFocus(GetDlgItem(window, selected));
+        ShowWindow(window, SW_SHOW);
+        SetForegroundWindow(window);
+        SetTimer(window, 1, 30, None);
+        let mut msg = std::mem::zeroed();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if matches!(msg.message, WM_KEYDOWN | WM_LBUTTONDOWN) {
+                show_prompts(window, false);
+            }
+            if !key(window, &msg) && IsDialogMessageW(window, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+    usize::try_from(CHOICE.load(Ordering::Relaxed)).ok()
+}
+
+/// The buttons that are down on any controller, with the left stick as a D-pad. Nothing when there is no controller.
+fn buttons() -> Option<u16> {
+    (0..4).fold(None, |all, i| unsafe {
+        let mut state: XINPUT_STATE = std::mem::zeroed();
+        if XInputGetState(i, &mut state) != 0 {
+            return all;
+        }
+        let stick = |value: i16, more: u16, less: u16| match value {
+            16384.. => more,
+            ..=-16384 => less,
+            _ => 0,
+        };
+        let pad = state.Gamepad;
+        Some(all.unwrap_or(0) | pad.wButtons | stick(pad.sThumbLY, UP, DOWN) | stick(pad.sThumbLX, RIGHT, LEFT))
+    })
+}
+
+fn redraw(window: HWND) {
+    VIEW.with_borrow_mut(|v| {
+        let v = v.as_mut().unwrap();
+        v.draw(v.selected);
+    });
+    unsafe { RedrawWindow(window, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN) };
+}
+
+fn show_prompts(window: HWND, pad: bool) {
+    let changed = VIEW.with_borrow_mut(|v| std::mem::replace(&mut v.as_mut().unwrap().pad, pad) != pad);
+    if changed {
+        redraw(window);
+    }
+}
+
+fn play(sound: Sound, wait: bool) {
+    VIEW.with_borrow_mut(|v| v.as_mut().unwrap().play(sound, wait));
+}
+
+/// The keys that ordinary buttons don't know. Says whether it was one.
+fn key(window: HWND, msg: &MSG) -> bool {
+    let settings = selected() >= FIRST_SETTING;
+    if msg.message != WM_KEYDOWN {
+        return false;
+    }
+    match msg.wParam as u16 {
+        VK_LEFT if settings => change(window, false),
+        VK_RIGHT if settings => change(window, true),
+        // Otherwise it would be a click, which goes by where the mouse is.
+        VK_SPACE => pick(window),
+        k if k == b'S' as u16 && !settings => open_settings(window),
+        _ => return false,
+    }
+    true
+}
+
+fn selected() -> i32 {
+    VIEW.with_borrow(|v| v.as_ref().unwrap().selected)
+}
+
+fn close(window: HWND, item: usize) {
+    CHOICE.store(item as i32, Ordering::Relaxed);
+    // The window stays until it's done, as the sound would stop with this program.
+    play(if ITEMS[item].code == QUIT { Sound::Cancel } else { Sound::Start }, true);
+    unsafe { DestroyWindow(window) };
+}
+
+/// Without a file to change, the original menu opens. It makes one, after asking for the first settings.
+fn original(window: HWND) {
+    close(window, ITEMS.iter().rposition(|i| i.code == ORIGINAL).unwrap());
+}
+
+fn open_settings(window: HWND) {
+    if VIEW.with_borrow(|v| v.as_ref().unwrap().config.is_none()) {
+        return original(window);
+    }
+    switch(window, FIRST_SETTING);
+    play(Sound::Open, false);
+}
+
+/// Shows the list that a button is in, with the focus on that one.
+fn switch(window: HWND, to: i32) {
+    let button = |id| unsafe { GetDlgItem(window, id) };
+    let show = |on: bool, settings: bool| {
+        let ids = VIEW.with_borrow(|v| v.as_ref().unwrap().ids(settings));
+        ids.into_iter().for_each(|id| _ = unsafe { ShowWindow(button(id), if on { SW_SHOWNA } else { SW_HIDE }) });
+    };
+    let settings = to >= FIRST_SETTING;
+    show(true, settings);
+    // Before the others are hidden, as that would take the focus away.
+    unsafe { SetFocus(button(to)) };
+    show(false, !settings);
+}
+
+fn back(window: HWND) {
+    if selected() >= FIRST_SETTING {
+        switch(window, FIRST + ITEMS.iter().position(|i| i.code == collections::SETTINGS).unwrap() as i32);
+        play(Sound::Cancel, false);
+    } else {
+        close(window, ITEMS.iter().position(|i| i.code == QUIT).unwrap());
+    }
+}
+
+/// Does what the selected button is for.
+fn pick(window: HWND) {
+    match line(selected()) {
+        (false, i) if ITEMS[i].code == collections::SETTINGS => open_settings(window),
+        (false, i) if ITEMS[i].code == QUIT => back(window),
+        (false, i) => close(window, i),
+        (true, BINDINGS) => original(window),
+        (true, BACK) => back(window),
+        (true, _) => change(window, true),
+    }
+}
+
+fn change(window: HWND, forward: bool) {
+    let id = selected();
+    let Some(setting) = SETTINGS.get(line(id).1) else { return };
+    let result = VIEW.with_borrow_mut(|v| v.as_mut().unwrap().config.as_mut().unwrap().change(setting, forward));
+    match result {
+        Ok(false) => (),
+        Ok(true) => {
+            play(Sound::Click, false);
+            let (title, value) = VIEW.with_borrow(|v| v.as_ref().unwrap().label(id));
+            // Only screen readers see this.
+            unsafe { SetWindowTextW(GetDlgItem(window, id), wide(&format!("{title} {value}")).as_ptr()) };
+            redraw(window);
+        }
+        Err(e) => error(&e),
+    }
+}
+
+/// A click on the left half of a value goes back.
+fn click(window: HWND, id: i32) {
+    if let (true, 0..BINDINGS) = line(id) {
+        let mut mouse = POINT { x: 0, y: 0 };
+        let middle = VIEW.with_borrow(|v| {
+            let v = v.as_ref().unwrap();
+            let right = v.place(id).right - v.px(14.0);
+            (right - v.px(VALUE)..right - v.px(VALUE / 2.0), right)
+        });
+        unsafe {
+            GetCursorPos(&mut mouse);
+            ScreenToClient(window, &mut mouse);
+        }
+        return change(window, !middle.0.contains(&mouse.x));
+    }
+    pick(window);
+}
+
+/// Whether the mouse really moved. Windows also says so when something else moved under it.
+unsafe fn mouse_moved() -> bool {
+    static LAST: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+    let mut now = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut now) };
+    LAST.lock().unwrap().replace((now.x, now.y)).is_some_and(|last| last != (now.x, now.y))
+}
+
+unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe {
+        match msg {
+            WM_COMMAND => match ((w & 0xffff) as i32, (w >> 16) as u32) {
+                // Enter arrives here, as the focus is on a button that isn't a default one.
+                (IDOK, _) => pick(window),
+                (IDCANCEL, _) => back(window),
+                // The focus also comes back to the same button, when switching windows.
+                (id, BN_SETFOCUS) if id != selected() => {
+                    VIEW.with_borrow_mut(|v| v.as_mut().unwrap().selected = id);
+                    redraw(window);
+                    play(if id < FIRST_SETTING { Sound::Cursor } else { Sound::Click }, false);
+                }
+                (id, BN_CLICKED) => click(window, id),
+                _ => (),
+            },
+            WM_TIMER => {
+                let press = PAD.lock().unwrap().press(buttons().unwrap_or(0), GetTickCount64());
+                // Presses meant for another window must not reach this one behind it.
+                let Some(press) = press.filter(|_| GetForegroundWindow() == window) else { return 0 };
+                show_prompts(window, true);
+                let confirm = VIEW.with_borrow(|v| {
+                    let swapped = v.as_ref().unwrap().config.as_ref().is_some_and(Config::swapped);
+                    if swapped { Press::Side } else { Press::Bottom }
+                });
+                let settings = selected() >= FIRST_SETTING;
+                match press {
+                    Press::Up | Press::Down => _ = SetFocus(GetNextDlgTabItem(window, GetFocus(), (press == Press::Up) as i32)),
+                    Press::Left | Press::Right if settings => change(window, press == Press::Right),
+                    Press::Left | Press::Right => (),
+                    Press::Settings if !settings => open_settings(window),
+                    Press::Settings => (),
+                    p if p == confirm => pick(window),
+                    _ => back(window),
+                }
+            }
+            // How the arrow keys and Tab ask to move the focus. Only real dialogs do that by themselves.
+            WM_NEXTDLGCTL => _ = SetFocus(if l != 0 { w as _ } else { GetNextDlgTabItem(window, GetFocus(), w as _) }),
+            WM_MOUSEWHEEL => {
+                if selected() >= FIRST_SETTING {
+                    change(window, (w >> 16) as i16 > 0);
+                }
+            }
+            // Arrives for the button under the mouse too, so pointing at a game shows its cover.
+            WM_SETCURSOR => {
+                if mouse_moved() && w as HWND != window && w as HWND != GetFocus() && GetForegroundWindow() == window {
+                    SetFocus(w as _);
+                }
+                return DefWindowProcW(window, msg, w, l);
+            }
+            // Switching windows takes the focus off the button, and it isn't given back by itself.
+            WM_ACTIVATE => {
+                static LAST: AtomicI32 = AtomicI32::new(0);
+                if w & 0xffff == 0 {
+                    LAST.store(GetDlgCtrlID(GetFocus()), Ordering::Relaxed);
+                } else if LAST.load(Ordering::Relaxed) >= FIRST {
+                    SetFocus(GetDlgItem(window, LAST.load(Ordering::Relaxed)));
+                }
+            }
+            WM_DRAWITEM => {
+                let item = &*(l as *const DRAWITEMSTRUCT);
+                VIEW.with_borrow(|v| {
+                    let v = v.as_ref().unwrap();
+                    let place = v.place(item.CtlID as i32);
+                    v.show(item.hDC, place.left, place.top, item.rcItem);
+                });
+            }
+            WM_PAINT => {
+                let mut paint = std::mem::zeroed();
+                let dc = BeginPaint(window, &mut paint);
+                VIEW.with_borrow(|v| {
+                    if let Some(v) = v {
+                        v.show(dc, 0, 0, paint.rcPaint);
+                    }
+                });
+                EndPaint(window, &paint);
+            }
+            // The picture covers all of it, and clearing it first would flicker.
+            WM_ERASEBKGND => return 1,
+            WM_DESTROY => PostQuitMessage(0),
+            _ => return DefWindowProcW(window, msg, w, l),
+        }
+        0
+    }
+}

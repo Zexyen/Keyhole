@@ -1914,6 +1914,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "keyhole-menu"
+version = "0.1.7"
+dependencies = [
+ "keyhole",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "khronos_api"
 version = "3.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

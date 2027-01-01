@@ -601,19 +601,88 @@ fn install_lua(game: &Path) -> Res<()> {
     Ok(())
 }
 
+/// The collections' own game menus.
+const MENUS: [&str; 2] = ["KINGDOM HEARTS HD 1.5+2.5 Launcher.exe", "KINGDOM HEARTS HD 2.8 Launcher.exe"];
+
+/// Where the menu is, and where the original goes. Keyhole's takes its name, and starts the original for the movies.
+/// The original being in its other place is what says that Keyhole's menu is wanted.
+fn menu_paths(game: &Path) -> Option<(PathBuf, PathBuf)> {
+    let paths = |name| (game.join(name), game.join(name).with_extension("original.exe"));
+    MENUS.into_iter().map(paths).find(|(menu, original)| menu.is_file() || original.is_file())
+}
+
+fn is_our_menu(exe: &[u8]) -> bool {
+    has(exe, "keyhole-menu.txt")
+}
+
+/// Whether this is a game folder that Keyhole's menu works in. Epic's version starts its games in another way.
+pub fn can_have_menu(game: &Path) -> bool {
+    game.join("steam_api64.dll").is_file() && menu_paths(game).is_some()
+}
+
+pub fn has_menu(game: &Path) -> bool {
+    menu_paths(game).is_some_and(|(_, original)| original.is_file())
+}
+
+/// Steam puts the original back when it updates or verifies the game.
+fn menu_outdated(game: &Path, ours: Option<&[u8]>) -> Res<bool> {
+    match menu_paths(game) {
+        Some((menu, original)) if original.is_file() && ours.is_some() => Ok(read(&menu)?.as_deref() != ours),
+        _ => Ok(false),
+    }
+}
+
+pub fn add_menu(game: &Path, ours: &[u8]) -> Res<()> {
+    let missing = "The original game menu is missing, verify the game's files in Steam first";
+    let (menu, original) = menu_paths(game).ok_or(missing)?;
+    match read(&menu)? {
+        Some(d) if is_our_menu(&d) => (),
+        Some(_) => at(&menu, fs::rename(&menu, &original))?,
+        None => (),
+    }
+    if !original.is_file() {
+        return Err(missing.into());
+    }
+    replace(&menu, ours).inspect_err(|_| {
+        // Without any menu the collection doesn't start.
+        if !menu.exists() {
+            let _ = fs::rename(&original, &menu);
+        }
+    })
+}
+
+pub fn remove_menu(game: &Path) -> Res<()> {
+    let (menu, original) = menu_paths(game).ok_or("The game menu is missing, verify the game's files in Steam")?;
+    // Steam may have put a newer one back already.
+    if read(&menu)?.is_some_and(|d| !is_our_menu(&d)) {
+        return at(&original, fs::remove_file(&original));
+    }
+    at(&original, fs::rename(&original, &menu))
+}
+
+/// Adds or removes the menu in every one of these game folders. It has the games of all the folders it's in.
+pub fn set_menus(games: &[PathBuf], ours: Option<&[u8]>, on: bool) -> Res<()> {
+    for game in games.iter().filter(|g| has_menu(g) != on) {
+        if on { add_menu(game, ours.ok_or("keyhole-menu.exe is not next to the manager")?)? } else { remove_menu(game)? }
+    }
+    Ok(())
+}
+
 /// Set up, but the game has never started with Keyhole, which writes the log. From Steam on Linux that takes a launch option.
 pub fn never_ran(game: &Path) -> bool {
     game.join("dinput8.dll").exists() && !game.join("keyhole.log").exists()
 }
 
-/// What stops mods from loading, if anything.
-pub fn problem(game: &Path, ours: Option<&[u8]>) -> Res<Option<&'static str>> {
+/// What "Set up" has to fix, if anything.
+pub fn problem(game: &Path, ours: Option<&[u8]>, menu: Option<&[u8]>) -> Res<Option<&'static str>> {
     Ok(if dll_outdated(game, ours)? {
         Some("Keyhole is missing from the game folder or out of date")
     } else if active_panacea(game)?.is_some() {
         Some("OpenKH's Panacea is active and would replace the same files")
     } else if needs_lua(game)? {
         Some("Some of your mods have Lua scripts, which need LuaBackend. Set up downloads it from GitHub")
+    } else if menu_outdated(game, menu)? {
+        Some("Keyhole's game menu is out of date, or Steam has put the original one back")
     } else {
         None
     })
@@ -640,7 +709,7 @@ fn split_list(mods: &Path) -> Res<()> {
     Ok(())
 }
 
-pub fn set_up(game: &Path, ours: Option<&[u8]>) -> Res<()> {
+pub fn set_up(game: &Path, ours: Option<&[u8]>, menu: Option<&[u8]>) -> Res<()> {
     let outdated = dll_outdated(game, ours)?;
     if outdated && ours.is_none() {
         return Err("dinput8.dll is not next to the manager, so there is nothing to install".into());
@@ -657,6 +726,9 @@ pub fn set_up(game: &Path, ours: Option<&[u8]>) -> Res<()> {
     }
     at(game, fs::create_dir_all(game.join("mods")))?;
     split_list(&game.join("mods"))?;
+    if let Some(menu) = menu.filter(|_| has_menu(game)) {
+        add_menu(game, menu)?;
+    }
     // Last, so being offline does not keep the other mods from working.
     if needs_lua(game)? { install_lua(game) } else { Ok(()) }
 }
@@ -955,17 +1027,17 @@ mod tests {
     fn set_up_replaces_only_our_dll_and_parks_panacea() {
         let t = Tmp::new("setup");
         let ours = Some(&b"keyhole.log Dream Drop Distance v2"[..]);
-        assert!(problem(&t.0, ours).unwrap().is_some());
-        assert!(set_up(&t.0, None).is_err());
+        assert!(problem(&t.0, ours, None).unwrap().is_some());
+        assert!(set_up(&t.0, None, None).is_err());
         t.put("dinput8.dll", "someone else's");
-        assert!(problem(&t.0, ours).is_err() && set_up(&t.0, ours).is_err());
+        assert!(problem(&t.0, ours, None).is_err() && set_up(&t.0, ours, None).is_err());
         t.put("dinput8.dll", "keyhole.log v1");
         t.put("version.dll", "a Panacea build");
         t.put("DBGHELP.dll", "a Panacea build");
-        assert!(problem(&t.0, None).unwrap().is_some());
-        set_up(&t.0, ours).unwrap();
-        assert_eq!(problem(&t.0, ours), Ok(None));
-        assert_eq!(problem(&t.0, None), Ok(None));
+        assert!(problem(&t.0, None, None).unwrap().is_some());
+        set_up(&t.0, ours, None).unwrap();
+        assert_eq!(problem(&t.0, ours, None), Ok(None));
+        assert_eq!(problem(&t.0, None, None), Ok(None));
         for name in ["version.dll", "DBGHELP.dll"] {
             assert!(t.0.join(format!("{name}.off")).is_file() && !t.0.join(name).exists());
         }
@@ -973,13 +1045,62 @@ mod tests {
 
         // LuaBackend is only asked for by mods with scripts, and one that is already there is used.
         t.put("mods/a/kh2/scripts/a.lua", "");
-        assert!(problem(&t.0, ours).unwrap().unwrap().contains("LuaBackend"));
+        assert!(problem(&t.0, ours, None).unwrap().unwrap().contains("LuaBackend"));
         t.put("LuaBackend.toml", "mine");
         t.put("DBGHELP.dll", "reads LuaBackend.toml");
-        set_up(&t.0, ours).unwrap();
-        assert_eq!(problem(&t.0, ours), Ok(None));
+        set_up(&t.0, ours, None).unwrap();
+        assert_eq!(problem(&t.0, ours, None), Ok(None));
         assert!(t.0.join("LuaBackend.dll").is_file() && !t.0.join("DBGHELP.dll").exists());
         assert_eq!(fs::read(t.0.join("LuaBackend.toml")).unwrap(), b"mine");
+    }
+
+    #[test]
+    fn the_original_menu_is_never_lost() {
+        MENUS.into_iter().for_each(keeps_the_original);
+    }
+
+    fn keeps_the_original(name: &str) {
+        let t = Tmp::new(name);
+        let (v1, v2) = (&b"keyhole-menu.txt v1"[..], &b"keyhole-menu.txt v2"[..]);
+        let dll = Some(&b"keyhole.log"[..]);
+        let menu = || fs::read(t.0.join(name)).unwrap();
+        t.put("dinput8.dll", "keyhole.log");
+        assert!(add_menu(&t.0, v1).is_err() && !t.0.join(name).exists(), "nothing to keep");
+        t.put(name, "original");
+        assert!(!can_have_menu(&t.0), "Epic");
+        t.put("steam_api64.dll", "");
+        assert!(can_have_menu(&t.0) && !has_menu(&t.0));
+        set_up(&t.0, dll, Some(v1)).unwrap();
+        assert_eq!(menu(), b"original", "only installed when asked for");
+
+        // Twice, as the second time must not take Keyhole's menu for the original.
+        for _ in 0..2 {
+            add_menu(&t.0, v1).unwrap();
+            assert!(has_menu(&t.0) && menu() == v1);
+        }
+        assert_eq!(problem(&t.0, dll, Some(v1)), Ok(None));
+        assert_eq!(problem(&t.0, dll, None), Ok(None));
+        assert!(problem(&t.0, dll, Some(v2)).unwrap().is_some());
+        set_up(&t.0, dll, Some(v2)).unwrap();
+        assert_eq!(menu(), v2);
+
+        // Steam updated the game, so its new menu is the one to keep.
+        t.put(name, "original 2");
+        assert!(problem(&t.0, dll, Some(v2)).unwrap().is_some());
+        set_up(&t.0, dll, Some(v2)).unwrap();
+        assert_eq!(menu(), v2);
+        remove_menu(&t.0).unwrap();
+        assert!(!has_menu(&t.0) && menu() == b"original 2");
+
+        let (games, here) = ([t.0.clone()], || has_menu(&t.0));
+        assert!(set_menus(&games, None, true).is_err() && !here());
+        for on in [true, true, false, false, true] {
+            set_menus(&games, Some(v2), on).unwrap();
+            assert_eq!(here(), on);
+        }
+        t.put(name, "original 3");
+        remove_menu(&t.0).unwrap();
+        assert!(!has_menu(&t.0) && menu() == b"original 3");
     }
 
     /// Needs the internet.

@@ -121,6 +121,10 @@ struct Manager {
     folders: [String; 2],
     /// The DLL shipped next to the manager.
     dll: Option<Vec<u8>>,
+    /// The game menu shipped next to the manager.
+    menu: Option<Vec<u8>>,
+    /// Whether any of the game folders can have that menu, and all of those have it.
+    menu_state: Option<bool>,
     problem: Result<Option<&'static str>, String>,
     mods: Vec<Mod>,
     repo: String,
@@ -168,11 +172,13 @@ struct Manager {
 }
 
 impl Manager {
-    fn new(game: &'static Game, folders: [String; 2], dll: Option<Vec<u8>>, pad: Receiver<Pad>) -> Self {
+    fn new(game: &'static Game, folders: [String; 2], dll: Option<Vec<u8>>, menu: Option<Vec<u8>>, pad: Receiver<Pad>) -> Self {
         let mut m = Self {
             game,
             folders,
             dll,
+            menu,
+            menu_state: None,
             problem: Ok(None),
             mods: vec![],
             repo: String::new(),
@@ -216,7 +222,9 @@ impl Manager {
         };
         let [_, _, kh2, _, kh3d] = &GAMES;
         let last = saved("selected").and_then(|id| GAMES.iter().find(|g| g.id == id));
-        let mut m = Self::new(last.unwrap_or(kh2), [folder(kh2), folder(kh3d)], fs::read(here.join("dinput8.dll")).ok(), pad::listen(cc.egui_ctx.clone()));
+        let shipped = |name: &str| fs::read(here.join(name)).ok();
+        let (dll, menu) = (shipped("dinput8.dll"), shipped("keyhole-menu.exe"));
+        let mut m = Self::new(last.unwrap_or(kh2), [folder(kh2), folder(kh3d)], dll, menu, pad::listen(cc.egui_ctx.clone()));
         if update::app().is_some() {
             m.newer = Some(background(&cc.egui_ctx, update::newer));
         }
@@ -244,8 +252,12 @@ impl Manager {
     fn refresh(&mut self) {
         self.mods.clear();
         self.presets.clear();
+        self.menu_state = None;
         if self.ready() {
-            self.problem = mods::problem(&self.folder(), self.dll.as_deref());
+            let game = self.folder();
+            let menus = self.menu_folders();
+            self.menu_state = (!menus.is_empty()).then(|| menus.iter().all(|g| mods::has_menu(g)));
+            self.problem = mods::problem(&game, self.dll.as_deref(), self.menu.as_deref());
             match mods::list(&self.mods_folder(), self.game) {
                 Ok(l) => self.mods = l,
                 Err(e) => self.message = Err(e),
@@ -329,12 +341,15 @@ impl Manager {
             Ok(Some(p)) => {
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Set up").clicked() {
-                        let (game, dll) = (self.folder(), self.dll.clone());
+                        let (game, dll, menu) = (self.folder(), self.dll.clone(), self.menu.clone());
                         self.message = Ok("Setting up...".into());
-                        self.start(ui.ctx(), move || mods::set_up(&game, dll.as_deref()).map(|()| "Set up is done".into()));
+                        self.start(ui.ctx(), move || mods::set_up(&game, dll.as_deref(), menu.as_deref()).map(|()| "Set up is done".into()));
                     }
                     ui.colored_label(ui.visuals().warn_fg_color, p);
                 });
+                if !self.settings {
+                    self.game_menu(ui);
+                }
             }
             Err(e) => {
                 ui.colored_label(ui.visuals().error_fg_color, e);
@@ -344,6 +359,26 @@ impl Manager {
             ui.label("Play loads your mods. To also have them when you start the game from Steam, right-click it there, choose Properties, and paste this under Launch Options:");
             launch_option(ui);
             ui.weak("This moves to Settings once the game has started with Keyhole.");
+        }
+    }
+
+    /// Both collections get the same menu, as it's one list with the games of both.
+    fn menu_folders(&self) -> Vec<PathBuf> {
+        let folders = self.folders.iter().filter(|f| !f.trim().is_empty()).map(|f| PathBuf::from(f.trim()).components().collect());
+        folders.filter(|f: &PathBuf| mods::can_have_menu(f)).collect()
+    }
+
+    /// Installs or removes Keyhole's game menu right away, like the switch of a mod.
+    fn game_menu(&mut self, ui: &mut egui::Ui) {
+        let Some(mut on) = self.menu_state else { return };
+        let text = "Replace the slow game menus with Keyhole's, which has all the games in one list";
+        let works = on || self.menu.is_some();
+        if ui.add_enabled(works, egui::Checkbox::new(&mut on, text)).changed() {
+            let done = mods::set_menus(&self.menu_folders(), self.menu.as_deref(), on);
+            self.done(done.map(|()| if on { "Keyhole's game menu is installed" } else { "The original game menus are back" }.into()));
+        }
+        if !works {
+            ui.weak("keyhole-menu.exe is not next to the manager. It's in the same download.");
         }
     }
 
@@ -425,6 +460,7 @@ impl Manager {
         if !ready {
             return;
         }
+        self.game_menu(ui);
         if cfg!(target_os = "linux") && !self.needs_launch_option() {
             ui.label("Steam launch option:");
             launch_option(ui);
@@ -934,7 +970,7 @@ mod tests {
         }
         let (pad, rx) = channel();
         let ctx = egui::Context::default();
-        let mut t = Rig { ctx, app: Manager::new(&GAMES[2], [game.display().to_string(), String::new()], None, rx), pad, screen };
+        let mut t = Rig { ctx, app: Manager::new(&GAMES[2], [game.display().to_string(), String::new()], None, None, rx), pad, screen };
         let jpeg = game.join("mods/m39/icon.png");
         image::RgbImage::new(2, 2).save_with_format(jpeg, image::ImageFormat::Jpeg).unwrap();
         fs::write(game.join("mods/m38/icon.png"), "not a picture").unwrap();
