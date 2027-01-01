@@ -1,5 +1,6 @@
 //! The games this menu has, from both collections. Those are separate on Steam, and each starts its own copy of the menu.
 use crate::art::Frame;
+use crate::music::Source;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -68,6 +69,8 @@ pub struct Item {
     /// Which of `COLLECTIONS` a game is in.
     pub home: Option<usize>,
     pub cover: Option<Cover>,
+    /// What plays on its title screen.
+    pub music: Option<Source>,
 }
 
 /// The movies are part of the original menu, so that one has to run for them. Never written to the shared memory.
@@ -81,26 +84,30 @@ const HD15: (usize, &str) = (0, "HD 1.5 ReMIX");
 const HD25: (usize, &str) = (0, "HD 2.5 ReMIX");
 const HD28: (usize, &str) = (1, "HD 2.8 Final Chapter Prologue");
 
-const fn game(of: (usize, &'static str), title: &'static str, code: i32, name: &'static str, color: u32, from: usize) -> Item {
+const fn game(of: (usize, &'static str), title: &'static str, code: i32, name: &'static str, color: u32, from: usize, music: Source) -> Item {
     let note = if code == ORIGINAL { "Movie" } else { "" };
-    Item { title, note, code, heading: of.1, home: Some(of.0), cover: Some(Cover { name, color, from }) }
+    Item { title, note, code, heading: of.1, home: Some(of.0), cover: Some(Cover { name, color, from }), music: Some(music) }
 }
 
 const fn other(title: &'static str, note: &'static str, code: i32) -> Item {
-    Item { title, note, code, heading: "", home: None, cover: None }
+    Item { title, note, code, heading: "", home: None, cover: None, music: None }
 }
 
+use Source::{Archive, Video};
+
+/// The music was found by recording the title screens and comparing that with every music file there is.
 pub static ITEMS: [Item; 12] = [
-    game(HD15, "Kingdom Hearts Final Mix", 1, "khfm", 0x5b93f0, 0),
-    game(HD15, "Re:Chain of Memories", 2, "recom", 0xc9ccd6, 0),
-    game(HD15, "358/2 Days", ORIGINAL, "days", 0xf08468, 0),
-    game(HD25, "Kingdom Hearts II Final Mix", 3, "kh2", 0x3da5ff, 0),
-    game(HD25, "Birth by Sleep Final Mix", 4, "bbs", 0x7fd0f5, 0),
-    game(HD25, "Re:coded", ORIGINAL, "recoded", 0xf2b544, 0),
+    game(HD15, "Kingdom Hearts Final Mix", 1, "khfm", 0x5b93f0, 0, Archive("dt", "kh1", 0x35281b8f20c5dceacb454c9b290cc704)),
+    game(HD15, "Re:Chain of Memories", 2, "recom", 0xc9ccd6, 0, Archive("dt", "recom", 0x3563dea629b730768b66b3e2080ed80b)),
+    game(HD15, "358/2 Days", ORIGINAL, "days", 0xf08468, 0, Archive("", "mare", 0x0b028309da680073f268ee0833b2aa19)),
+    game(HD25, "Kingdom Hearts II Final Mix", 3, "kh2", 0x3da5ff, 0, Archive("dt", "kh2", 0x27b3433d15a9cced2ee6bd02332227fd)),
+    game(HD25, "Birth by Sleep Final Mix", 4, "bbs", 0x7fd0f5, 0, Archive("dt", "bbs", 0x55d5cc65bf1bdb7c6a53b3d6f6abb72c)),
+    game(HD25, "Re:coded", ORIGINAL, "recoded", 0xf2b544, 0, Archive("", "mare", 0xd06ac941694b08eb9594080f7e9fb95d)),
     // The original reuses names of pictures from the other collection.
-    game(HD28, "Dream Drop Distance", 1, "kh2", 0xf0705f, 110),
-    game(HD28, "0.2 Birth by Sleep", 2, "bbs", 0x6fa8ff, 20),
-    game(HD28, "\u{3c7} Back Cover", ORIGINAL, "recoded", 0xb59cf5, 60),
+    game(HD28, "Dream Drop Distance", 1, "kh2", 0xf0705f, 110, Archive("dt", "kh3d", 0x3e6d6c41e4d8762214fdccdbe2b9e529)),
+    // Its own music is in an encrypted archive, so this is what the original menu of HD 2.8 plays.
+    game(HD28, "0.2 Birth by Sleep", 2, "bbs", 0x6fa8ff, 20, Archive("", "launcher28", 0x4cc8486c5da1537542b29cd30666d355)),
+    game(HD28, "\u{3c7} Back Cover", ORIGINAL, "recoded", 0xb59cf5, 60, Video("STEAM/KH3D/Launcher/MOVIE/key_title01.mp4")),
     other("Settings", "", SETTINGS),
     other("Original menu", "Key bindings, credits", ORIGINAL),
     other("Quit", "", QUIT),

@@ -16,6 +16,7 @@ docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/src" -w /src \
     {
         cargo tree --locked -p keyhole-manager -e normal,build --prefix none --format "{p} | {l} | {r}"
         cargo tree --locked -p keyhole-manager -e normal,build --prefix none --format "{p} | {l} | {r}" --target x86_64-pc-windows-gnu
+        cargo tree --locked -p keyhole-menu -e normal,build --prefix none --format "{p} | {l} | {r}" --target x86_64-pc-windows-gnu
     } | sed "s/ (\*)$//" | grep -v "^keyhole" | sort -u > "$0/crates.txt"
     while read -r name version _; do
         cd "$CARGO_HOME"/registry/src/*/"$name-${version#v}"

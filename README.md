@@ -117,7 +117,9 @@ opens the on-screen keyboard, or press Steam + X.
 When you start HD 1.5+2.5 ReMIX or HD 2.8 Final Chapter Prologue from Steam, it first shows a menu to choose a game from.
 That menu is a whole copy of the game's engine, so it's slow to open. Keyhole's menu lists the games with the cover of the
 selected one next to them, and remembers the last one you started. The covers, button icons and sounds are the original
-menu's, read from your game folder. On one Linux PC the original of HD 1.5+2.5 took about 28 seconds to show its list
+menu's, read from your game folder. So is the music: it plays what the selected game has on its title screen, and fades
+over when you select another one. 0.2 Birth by Sleep keeps its music in an encrypted archive, so that one gets the music
+of HD 2.8's original menu. On one Linux PC the original of HD 1.5+2.5 took about 28 seconds to show its list
 without skipping the logos, and Keyhole's took about 2.
 
 If you have both collections, either one shows the games of both. When you pick a game from the other collection, Steam
@@ -131,8 +133,8 @@ those opens the original.
 
 "Settings" changes the display, sound and controller settings that the games share. A change is saved right away and
 counts from the next game you start. Each collection has its own settings, so what you change is also passed on to the
-other one, the next time that one starts. Settings you don't touch stay different if they were. The menu plays the
-original's sounds, as loud as "Master volume" and "Sound effects" are set.
+other one, the next time that one starts. Settings you don't touch stay different if they were. The menu is as
+loud as "Master volume", "Music" and "Sound effects" are set, so turn "Music" down to 0 if you don't want any.
 
 "Ultrawide" there fills screens that aren't 16:9, in every game the menu starts except Re:Chain of Memories and 0.2
 Birth by Sleep. It's off until you turn it on. It's [KH-Ultrawide](https://github.com/Zexyen/KH-Ultrawide), which is
