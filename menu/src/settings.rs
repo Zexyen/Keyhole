@@ -46,7 +46,7 @@ pub const SETTINGS: [Setting; 18] = [
     setting("Ultrawide", 0, Kind::Own(ULTRAWIDE)),
     setting("Skip intros", 0, Kind::Own(SKIP_INTROS)),
     setting("Frame rate", 0x1e, Kind::List(&[("30", 0), ("60", 1), ("120", 2), ("Unlocked", 3)])),
-    setting("60 FPS cutscenes", 0, Kind::Own(CUTSCENES, "On")),
+    setting("60 FPS cutscenes", 0, Kind::Own(CUTSCENES)),
     setting("V-Sync", 0x22, Kind::List(&[("Off", 0), ("On", 1)])),
     setting("Brightness", 0x20, Kind::Number(-50, 50)),
     setting("Color filter", FILTER, Kind::List(&[("Off", 0), ("Protanopia", 1), ("Deuteranopia", 2), ("Tritanopia", 3)])),
