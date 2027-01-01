@@ -1,6 +1,6 @@
 //! The settings all games of a collection share, which both collections keep in the same way. They read the file again each time one starts.
 use crate::{collections, replace};
-use dinput8::plugins::{set_ultrawide, ultrawide};
+use dinput8::plugins::{SKIP_INTROS, ULTRAWIDE, is_on, turn};
 use std::path::{Path, PathBuf};
 
 pub enum Kind {
@@ -12,8 +12,8 @@ pub enum Kind {
     Speed,
     /// Two numbers next to each other.
     Size,
-    /// Keyhole's own mod. It's not in the file, so it has no place there.
-    Ultrawide,
+    /// One of Keyhole's own, and what to call it when it's on. It's not in the file, so it has no place there.
+    Own(&'static str, &'static str),
 }
 
 pub struct Setting {
@@ -40,10 +40,11 @@ const BORDERLESS: i16 = 1;
 const WINDOWED: i16 = 2;
 
 /// Found in the original's own code for its defaults, and by changing the file and looking at what the original shows.
-pub const SETTINGS: [Setting; 16] = [
+pub const SETTINGS: [Setting; 17] = [
     setting("Screen mode", MODE, Kind::List(&[("Fullscreen", 0), ("Borderless", BORDERLESS), ("Windowed", WINDOWED)])),
     setting("Resolution", SIZE, Kind::Size),
-    setting("Ultrawide", 0, Kind::Ultrawide),
+    setting("Ultrawide", 0, Kind::Own(ULTRAWIDE, "On, except Re:CoM")),
+    setting("Skip intros", 0, Kind::Own(SKIP_INTROS, "On")),
     setting("Frame rate", 0x1e, Kind::List(&[("30", 0), ("60", 1), ("120", 2), ("Unlocked", 3)])),
     setting("V-Sync", 0x22, Kind::List(&[("Off", 0), ("On", 1)])),
     setting("Brightness", 0x20, Kind::Number(-50, 50)),
@@ -85,7 +86,7 @@ impl Config {
 
     /// Takes over what was changed in the other collection's menu.
     pub fn update(&mut self, here: &Path) -> Result<(), String> {
-        let known = |at: &usize| SETTINGS.iter().any(|s| s.at == *at && !matches!(s.kind, Kind::Ultrawide)) || *at == SIZE + 2;
+        let known = |at: &usize| SETTINGS.iter().any(|s| s.at == *at && !matches!(s.kind, Kind::Own(..))) || *at == SIZE + 2;
         let before = self.data.clone();
         for (at, value) in collections::read_changes(here).into_iter().filter(|(at, _)| known(at)) {
             self.set(at, value);
@@ -151,7 +152,7 @@ impl Config {
             Kind::Speed => format!("{:.1}", 1.0 + now as f32 / 10.0),
             Kind::Size if self.get(MODE) == BORDERLESS => "Same as the screen".into(),
             Kind::Size => format!("{now} x {}", self.get(of.at + 2)),
-            Kind::Ultrawide => if ultrawide(&self.here) { "On, except Re:CoM" } else { "Off" }.into(),
+            Kind::Own(file, on) => if is_on(&self.here, file) { on } else { "Off" }.into(),
         }
     }
 
@@ -166,10 +167,10 @@ impl Config {
             Kind::Number(..) if of.at == STRENGTH && self.get(FILTER) == 0 => (),
             Kind::Number(low, high) => self.set(of.at, now.saturating_add(step).clamp(low, high)),
             Kind::Speed => self.set(of.at, now.saturating_add(step).clamp(0, 40)),
-            Kind::Ultrawide => {
-                let on = !ultrawide(&self.here);
+            Kind::Own(file, _) => {
+                let on = !is_on(&self.here, file);
                 for folder in [&self.here].into_iter().chain(&self.other) {
-                    set_ultrawide(folder, on).map_err(|e| format!("The setting was not saved: {}: {e}", folder.display()))?;
+                    turn(folder, file, on).map_err(|e| format!("The setting was not saved: {}: {e}", folder.display()))?;
                 }
                 return Ok(true);
             }
@@ -259,13 +260,15 @@ mod tests {
         c.other = Some(here.clone());
         c.change(by("Music"), true).unwrap();
         c.change(by("Screen mode"), true).unwrap();
-        // This one isn't in the file, so it's turned on in the other collection right away.
+        // These aren't in the file, so they're turned on in the other collection right away.
         let saved = std::fs::read(&path).unwrap();
-        assert_eq!(c.value(by("Ultrawide")), "Off");
-        assert_eq!(c.change(by("Ultrawide"), true), Ok(true));
-        assert!(c.value(by("Ultrawide")).starts_with("On") && ultrawide(&home) && ultrawide(&here));
-        c.change(by("Ultrawide"), false).unwrap();
-        assert!(!ultrawide(&home) && !ultrawide(&here) && std::fs::read(&path).unwrap() == saved);
+        for (name, file) in [("Ultrawide", ULTRAWIDE), ("Skip intros", SKIP_INTROS)] {
+            assert_eq!(c.value(by(name)), "Off");
+            assert_eq!(c.change(by(name), true), Ok(true));
+            assert!(c.value(by(name)).starts_with("On") && is_on(&home, file) && is_on(&here, file));
+            c.change(by(name), false).unwrap();
+            assert!(!is_on(&home, file) && !is_on(&here, file) && std::fs::read(&path).unwrap() == saved);
+        }
         std::fs::remove_dir_all(&home).unwrap();
         let passed = collections::read_changes(&here);
         assert!(passed.contains_key(&MODE) && passed.contains_key(&0x2a) && passed.len() < 5, "{passed:?}");

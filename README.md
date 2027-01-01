@@ -146,6 +146,14 @@ built into Keyhole, so you don't have to install it as a mod. Its page says what
 - If you have KH-Ultrawide in a game's list of mods, that copy is used there, also when this setting is off.
 - Don't use it together with ReFined, which has its own ultrawide support for Kingdom Hearts II.
 
+"Skip intros" takes you straight to the main menu when a game starts, without the logos, the drawings and the movie before
+it. It works in every game the menu starts except 0.2 Birth by Sleep, and it's off until you turn it on.
+
+- Each collection needs "Set up" in the manager, and the launch option on Linux, like for other mods.
+- It changes both collections at once if both have Keyhole's menu. Turning the menu off turns this off too.
+- Without Keyhole's menu, put an empty file called `keyhole-skip-intros.txt` in the game folder to turn it on.
+- If nothing is skipped, `keyhole.log` in the game folder says why.
+
 About the menu itself:
 
 - It's only for the Steam versions, not for Epic.

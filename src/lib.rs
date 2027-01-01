@@ -3,6 +3,7 @@
 //! It also runs the plugins and scripts of mods, like OpenKH's Panacea.
 pub mod bar;
 pub mod games;
+pub mod intro;
 pub mod overlay;
 pub mod pkg;
 pub mod plugins;

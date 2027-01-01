@@ -653,8 +653,10 @@ pub fn add_menu(game: &Path, ours: &[u8]) -> Res<()> {
 
 pub fn remove_menu(game: &Path) -> Res<()> {
     let (menu, original) = menu_paths(game).ok_or("The game menu is missing, verify the game's files in Steam")?;
-    // Only Keyhole's menu can turn this off again.
-    at(game, plugins::set_ultrawide(game, false))?;
+    // Only Keyhole's menu can turn these off again.
+    for setting in [plugins::ULTRAWIDE, plugins::SKIP_INTROS] {
+        at(game, plugins::turn(game, setting, false))?;
+    }
     // Steam may have put a newer one back already.
     if read(&menu)?.is_some_and(|d| !is_our_menu(&d)) {
         return at(&original, fs::remove_file(&original));
@@ -1091,10 +1093,11 @@ mod tests {
         assert!(problem(&t.0, dll, Some(v2)).unwrap().is_some());
         set_up(&t.0, dll, Some(v2)).unwrap();
         assert_eq!(menu(), v2);
-        plugins::set_ultrawide(&t.0, true).unwrap();
+        let settings = [plugins::ULTRAWIDE, plugins::SKIP_INTROS];
+        settings.iter().for_each(|s| plugins::turn(&t.0, s, true).unwrap());
         remove_menu(&t.0).unwrap();
         assert!(!has_menu(&t.0) && menu() == b"original 2");
-        assert!(!plugins::ultrawide(&t.0), "nothing else could turn it off");
+        assert!(!settings.iter().any(|s| plugins::is_on(&t.0, s)), "nothing else could turn them off");
 
         let (games, here) = ([t.0.clone()], || has_menu(&t.0));
         assert!(set_menus(&games, None, true).is_err() && !here());

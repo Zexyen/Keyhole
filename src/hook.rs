@@ -1,4 +1,4 @@
-use crate::plugins;
+use crate::{intro, plugins};
 use crate::vfs::Vfs;
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::File;
@@ -178,6 +178,24 @@ unsafe fn start_plugins(base: *mut u8, root: &Path, game: &str, log: &dyn Fn(&st
     }
 }
 
+/// Before the plugins, as those may change the same code and this only knows the original.
+unsafe fn skip_intros(base: *mut u8, game: &str, log: &dyn Fn(&str)) {
+    unsafe {
+        let pe = base.add(0x3c).cast::<u32>().read_unaligned() as usize;
+        let size = base.add(pe + 80).cast::<u32>().read_unaligned() as usize;
+        let Some(changes) = intro::find(std::slice::from_raw_parts(base, size), game) else {
+            return log("the intro is not skipped: this version of the game is not supported");
+        };
+        for (at, new) in changes {
+            let (at, mut old) = (base.add(at), 0);
+            VirtualProtect(at.cast(), new.len(), 0x40, &mut old);
+            at.copy_from_nonoverlapping(new.as_ptr(), new.len());
+            VirtualProtect(at.cast(), new.len(), old, &mut old);
+        }
+        log("the intro is skipped");
+    }
+}
+
 unsafe fn install() -> Option<()> {
     unsafe {
         let base = GetModuleHandleA(std::ptr::null());
@@ -213,6 +231,9 @@ unsafe fn install() -> Option<()> {
             VirtualProtect(at.cast(), 8, old, &mut old);
         }
         if let Some(game) = plugins::game(&exe) {
+            if plugins::is_on(root, plugins::SKIP_INTROS) {
+                skip_intros(base, game, log);
+            }
             start_plugins(base, root, game, log);
         }
         Some(())
