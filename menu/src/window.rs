@@ -566,6 +566,8 @@ pub fn choose(home: usize, here: &Path, other: Option<PathBuf>, selected: usize)
         RegisterClassW(&class);
         let style = WS_POPUP | WS_CLIPCHILDREN;
         let window = CreateWindowExW(0, class.lpszClassName, w!("Kingdom Hearts"), style, 0, 0, width, height, null_mut(), null_mut(), module, null());
+        // Proton's Xalia puts a second selector on top of the buttons and moves it with the same controller, unless this is set.
+        SetPropW(window, w!("__xalia__supports_gamepad"), 1 as _);
         let view = View::new(home, here, other, selected, width as usize, height as usize);
         let (Some(mut view), false) = (view, window.is_null()) else {
             error("The menu's window could not be opened");
