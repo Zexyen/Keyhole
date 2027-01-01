@@ -12,6 +12,20 @@ pub fn game(exe: &Path) -> Option<&'static str> {
     GAMES.iter().find(|g| name.eq_ignore_ascii_case(g.exe)).map(|g| g.id)
 }
 
+/// The game menu leaves this file in the game folder while its Ultrawide setting is on.
+const ULTRAWIDE: &str = "keyhole-ultrawide.txt";
+
+pub fn ultrawide(root: &Path) -> bool {
+    root.join(ULTRAWIDE).is_file()
+}
+
+pub fn set_ultrawide(root: &Path, on: bool) -> io::Result<()> {
+    if on {
+        return fs::write(root.join(ULTRAWIDE), "");
+    }
+    fs::remove_file(root.join(ULTRAWIDE)).or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
+}
+
 pub fn is_plugin(rel: &str) -> bool {
     rel.starts_with("dll/") || rel.starts_with("scripts/")
 }
@@ -36,7 +50,7 @@ pub fn has_scripts(mods: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
-/// Fills `to` with the `dll` and `scripts` folders of every mod that is on.
+/// Fills `to` with the `dll` and `scripts` folders of every mod that is on, and with the ultrawide mod if that's on.
 pub fn stage(mods: &Path, game: &str, to: &Path, log: &dyn Fn(&str)) -> io::Result<()> {
     // These run just by being there, so the ones of mods turned off have to go. Other files can be
     // data the scripts saved.
@@ -47,6 +61,15 @@ pub fn stage(mods: &Path, game: &str, to: &Path, log: &dyn Fn(&str)) -> io::Resu
     for (_, p) in old {
         if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll") || e.eq_ignore_ascii_case("lua")) {
             fs::remove_file(p)?;
+        }
+    }
+    // It doesn't know Re:Chain of Memories. It goes before the mods, so a copy someone installed as a mod replaces this
+    // one instead of both changing the same code.
+    if game != "recom" && mods.parent().is_some_and(ultrawide) {
+        let dll = to.join("dll");
+        let copy = || fs::create_dir_all(&dll).and_then(|()| fs::write(dll.join("ultrawide.dll"), include_bytes!("ultrawide.dll")));
+        if let Err(e) = copy() {
+            log(&format!("the ultrawide mod was not copied: {e}"));
         }
     }
     for dir in enabled_mods(mods, game)? {
@@ -162,6 +185,28 @@ mod tests {
         fs::write(t.join("mods/kh1/a/a.lua"), "").unwrap();
         assert!(has_scripts(&t.join("mods")).unwrap() && run("kh1") && !run("kh2") && !run("bbs"));
         assert_eq!(game(Path::new("/g/Kingdom Hearts Dream Drop Distance.EXE")), Some("kh3d"));
+        fs::remove_dir_all(&t).unwrap();
+    }
+
+    #[test]
+    fn ultrawide_is_for_every_game_it_knows() {
+        let t = std::env::temp_dir().join(format!("keyhole-ultrawide-{}", std::process::id()));
+        let run = |game: &str| {
+            stage(&t.join("mods"), game, &t.join(game), &|_| ()).unwrap();
+            fs::read(t.join(game).join("dll/ultrawide.dll")).ok()
+        };
+        fs::create_dir_all(t.join("mods/own/kh2/dll")).unwrap();
+        fs::write(t.join("mods/own/kh2/dll/ultrawide.dll"), "own").unwrap();
+        set_ultrawide(&t, false).unwrap();
+        assert!(run("kh1").is_none());
+        set_ultrawide(&t, true).unwrap();
+        for game in ["kh1", "bbs", "kh3d"] {
+            assert!(run(game).is_some_and(|d| d.starts_with(b"MZ")), "{game}");
+        }
+        assert!(run("recom").is_none());
+        assert_eq!(run("kh2").unwrap(), b"own", "the mod someone installed wins");
+        set_ultrawide(&t, false).unwrap();
+        assert!(run("kh1").is_none() && run("kh2").is_some());
         fs::remove_dir_all(&t).unwrap();
     }
 

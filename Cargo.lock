@@ -1888,7 +1888,7 @@ dependencies = [
 
 [[package]]
 name = "keyhole"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "flate2",
  "md-5",
@@ -1898,7 +1898,7 @@ dependencies = [
 
 [[package]]
 name = "keyhole-manager"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "eframe",
  "flate2",
@@ -1915,7 +1915,7 @@ dependencies = [
 
 [[package]]
 name = "keyhole-menu"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "keyhole",
  "windows-sys 0.61.2",

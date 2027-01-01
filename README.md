@@ -134,6 +134,18 @@ counts from the next game you start. Each collection has its own settings, so wh
 other one, the next time that one starts. Settings you don't touch stay different if they were. The menu plays the
 original's sounds, as loud as "Master volume" and "Sound effects" are set.
 
+"Ultrawide" there fills screens that aren't 16:9, in every game the menu starts except Re:Chain of Memories and 0.2
+Birth by Sleep. It's off until you turn it on. It's [KH-Ultrawide](https://github.com/Zexyen/KH-Ultrawide), which is
+built into Keyhole, so you don't have to install it as a mod. Its page says what still looks wrong in which game.
+
+- Set "Screen mode" to "Borderless", otherwise the game may not use the whole screen.
+- Each collection needs "Set up" in the manager, and the launch option on Linux, like for other mods.
+- It changes both collections at once if both have Keyhole's menu. Turning the menu off turns this off too.
+- If you have KH-Ultrawide in a game's list of mods, that copy is used there, also when this setting is off.
+- Don't use it together with ReFined, which has its own ultrawide support for Kingdom Hearts II.
+
+About the menu itself:
+
 - It's only for the Steam versions, not for Epic.
 - The originals are kept in the game folders with `.original.exe` at the end of their name. Don't delete them, as
   turning the option off puts them back.
@@ -201,6 +213,9 @@ recipe asks for are read from the `.pkg` when the game loads the file.
     keyhole check <game folder> kh2 [mods folder]                      build every override, list problems
 
 ## Build and test
+
+`src/ultrawide.dll` is a copy of the one in [KH-Ultrawide](https://github.com/Zexyen/KH-Ultrawide). To update it, copy the
+new one over it.
 
 On Linux the manager needs the libudev headers. The Windows version is built with MinGW, also from Linux.
 
