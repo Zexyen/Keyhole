@@ -136,9 +136,9 @@ counts from the next game you start. Each collection has its own settings, so wh
 other one, the next time that one starts. Settings you don't touch stay different if they were. The menu is as
 loud as "Master volume", "Music" and "Sound effects" are set, so turn "Music" down to 0 if you don't want any.
 
-"Ultrawide" there fills screens that aren't 16:9, in every game the menu starts except Re:Chain of Memories and 0.2
-Birth by Sleep. It's off until you turn it on. It's [KH-Ultrawide](https://github.com/Zexyen/KH-Ultrawide), which is
-built into Keyhole, so you don't have to install it as a mod. Its page says what still looks wrong in which game.
+"Ultrawide" there fills screens that aren't 16:9, in every game the menu starts except 0.2 Birth by Sleep. It's off
+until you turn it on. It's [KH-Ultrawide](https://github.com/Zexyen/KH-Ultrawide), which is built into Keyhole, so you
+don't have to install it as a mod. Its page says what still looks wrong in which game.
 
 - Set "Screen mode" to "Borderless", otherwise the game may not use the whole screen.
 - Each collection needs "Set up" in the manager, and the launch option on Linux, like for other mods.
