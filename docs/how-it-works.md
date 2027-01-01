@@ -108,12 +108,16 @@ by Sleep.
 Keyhole's menu takes the place of the second exe and writes the same numbers, so the rest doesn't notice. For the movies
 it starts the original menu and waits for it, and that one writes the number.
 
+For Melon Mix it runs `Image/melon/MelonMix.exe -f Image/melon/roms/days.nds` in the collection's folder, the same as the
+launcher that comes with Melon Mix. Nothing is written to the memory, so the collection closes after it. On Linux that exe only
+starts the AppImage next to it, and closes before the game does.
+
 A game from the other collection can't be started like that, as it's another game to Steam. The menu writes which one it is
 to `keyhole-menu-start.txt` in the folder of the other collection, and opens `steam://rungameid/` with its number. The menu
 there finds the file, deletes it and starts the game without showing itself. Changed settings are passed on in
 `keyhole-menu-settings.txt`.
 
-The title music comes out of each game's archives, except for the movies, which have it with the original menu, and
+The title music comes out of each game's archives, except for Melon Mix and the movies, which have it with the original menu, and
 χ Back Cover, which has a video for its title screen. Most of it is Ogg Vorbis inside one of Square Enix's `.scd` files with
 only the header scrambled. Which file belongs to which game is in [`menu/src/collections.rs`](../menu/src/collections.rs).
 

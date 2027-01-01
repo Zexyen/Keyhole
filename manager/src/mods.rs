@@ -4,7 +4,7 @@ use dinput8::overlay::{ORDER, all_mods, enabled, game_dir, list_dir, mod_name, w
 use dinput8::{plugins, recipe};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 use std::{fs, io, iter};
 use zip::write::SimpleFileOptions;
@@ -588,12 +588,12 @@ pub fn unzip(zip: &[u8], name: &str) -> Res<Vec<u8>> {
 }
 
 pub fn http() -> ureq::Agent {
-    ureq::Agent::config_builder().https_only(true).timeout_global(Some(std::time::Duration::from_secs(300))).build().into()
+    ureq::Agent::config_builder().https_only(true).timeout_global(Some(std::time::Duration::from_secs(900))).build().into()
 }
 
 pub fn download(url: &str) -> Result<Vec<u8>, ureq::Error> {
-    // More than ureq's 10 MB, which Keyhole's own releases can be over.
-    http().get(url).call()?.body_mut().with_config().limit(100 << 20).read_to_vec()
+    // More than ureq's 10 MB, as Melon Mix's AppImage is 127 MB.
+    http().get(url).call()?.body_mut().with_config().limit(200 << 20).read_to_vec()
 }
 
 fn install_lua(game: &Path) -> Res<()> {
@@ -620,6 +620,34 @@ fn install_lua(game: &Path) -> Res<()> {
     }
     if !dll.exists() {
         replace(&dll, &unzip(&zip, "DBGHELP.dll")?)?;
+    }
+    Ok(())
+}
+
+// Not the latest one, as the files it needs and how it's started have changed between versions. Update all of these together.
+const MELON_URL: &str = "https://github.com/vitor251093/KHMelonMix/releases/download/v0.9.3";
+const MELON_WINDOWS: (&str, &str) = ("MelonMix-windows-x86_64.zip", "9e9b8c6978dbb0b1e39b3c350de012aabe597d1037306eb4d31037b861facec5");
+const MELON_LINUX: (&str, &str) = ("MelonMix-appimage-x86_64.zip", "17e6aa24876f16d052408dd5483233931129f6ad85c8356f0ed7c3617f16e725");
+/// Its exe and the game's ROM, where Melon Mix's own guide puts them in the collection's folder.
+pub const MELON_FILES: [&str; 2] = ["Image/melon/MelonMix.exe", "Image/melon/roms/days.nds"];
+
+/// Downloads Melon Mix, which is under the GPL like LuaBackend. The ROM has to come from the person's own cartridge.
+pub fn install_melon(game: &Path, linux: bool) -> Res<()> {
+    let (file, sha256) = if linux { MELON_LINUX } else { MELON_WINDOWS };
+    let data = download(&format!("{MELON_URL}/{file}")).map_err(|e| format!("Melon Mix was not downloaded: {e}"))?;
+    if format!("{:x}", Sha256::digest(&data)) != sha256 {
+        return Err("Melon Mix was not installed: the download is not the expected file".into());
+    }
+    let broken = |e: &dyn std::fmt::Display| format!("Melon Mix was not installed: {e}");
+    let mut zip = ZipArchive::new(Cursor::new(data)).map_err(|e| broken(&e))?;
+    let [exe, rom] = MELON_FILES.map(|f| game.join(f));
+    let roms = rom.parent().unwrap();
+    at(roms, fs::create_dir_all(roms))?;
+    // The exe goes last, as it being there is what says that the rest is too.
+    for name in ["MelonMix.AppImage", "MelonMix.exe"].into_iter().skip(usize::from(!linux)) {
+        let mut out = vec![];
+        zip.by_name(name).map_err(|e| broken(&e))?.read_to_end(&mut out).map_err(|e| broken(&e))?;
+        replace(&exe.with_file_name(name), &out)?;
     }
     Ok(())
 }
@@ -1144,5 +1172,21 @@ mod tests {
         assert_eq!(toml.lines().filter(|l| l.starts_with("game_docs = \"My Games/KINGDOM")).count(), 5);
         assert!(plugins::add_scripts(&toml, "kh2", Path::new("Z:/x")).is_some());
         assert_eq!(fs::read(t.0.join("LuaBackend.dll")).unwrap().len(), 935424);
+    }
+
+    /// Needs the internet.
+    #[test]
+    #[ignore]
+    fn downloads_melon_mix() {
+        for (linux, files) in [(false, &["MelonMix.exe", "roms"][..]), (true, &["MelonMix.AppImage", "MelonMix.exe", "roms"])] {
+            let t = Tmp::new(&format!("melon-{linux}"));
+            install_melon(&t.0, linux).unwrap();
+            let folder = t.0.join("Image/melon");
+            let mut names: Vec<_> = fs::read_dir(&folder).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+            names.sort();
+            assert_eq!(names, files);
+            assert!(fs::read(folder.join("MelonMix.exe")).unwrap().starts_with(b"MZ"));
+            assert!(!linux || fs::read(folder.join("MelonMix.AppImage")).unwrap().get(8..11) == Some(b"AI\x02"));
+        }
     }
 }

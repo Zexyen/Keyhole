@@ -79,6 +79,8 @@ pub const ORIGINAL: i32 = -1;
 pub const SETTINGS: i32 = -2;
 /// The same for the mods.
 pub const MODS: i32 = -3;
+/// Melon Mix isn't part of the collection, so this menu starts it itself.
+pub const MELON: i32 = -4;
 /// What's in the shared memory until something else is written, and closes the collection.
 pub const QUIT: i32 = 256;
 
@@ -87,7 +89,11 @@ const HD25: (usize, &str) = (0, "HD 2.5 ReMIX");
 const HD28: (usize, &str) = (1, "HD 2.8 Final Chapter Prologue");
 
 const fn game(of: (usize, &'static str), title: &'static str, code: i32, name: &'static str, color: u32, from: usize, music: Source) -> Item {
-    let note = if code == ORIGINAL { "Movie" } else { "" };
+    let note = match code {
+        ORIGINAL => "Movie",
+        MELON => "358/2 Days",
+        _ => "",
+    };
     Item { title, note, code, heading: of.1, home: Some(of.0), cover: Some(Cover { name, color, from }), music: Some(music) }
 }
 
@@ -101,7 +107,7 @@ use Source::{Archive, Video};
 pub static ITEMS: [Item; 13] = [
     game(HD15, "Kingdom Hearts Final Mix", 1, "khfm", 0x5b93f0, 0, Archive("dt", "kh1", 0x35281b8f20c5dceacb454c9b290cc704)),
     game(HD15, "Re:Chain of Memories", 2, "recom", 0xc9ccd6, 0, Archive("dt", "recom", 0x3563dea629b730768b66b3e2080ed80b)),
-    game(HD15, "358/2 Days", ORIGINAL, "days", 0xf08468, 0, Archive("", "mare", 0x0b028309da680073f268ee0833b2aa19)),
+    game(HD15, "Melon Mix", MELON, "days", 0xf08468, 0, Archive("", "mare", 0x0b028309da680073f268ee0833b2aa19)),
     game(HD25, "Kingdom Hearts II Final Mix", 3, "kh2", 0x3da5ff, 0, Archive("dt", "kh2", 0x27b3433d15a9cced2ee6bd02332227fd)),
     game(HD25, "Birth by Sleep Final Mix", 4, "bbs", 0x7fd0f5, 0, Archive("dt", "bbs", 0x55d5cc65bf1bdb7c6a53b3d6f6abb72c)),
     game(HD25, "Re:coded", ORIGINAL, "recoded", 0xf2b544, 0, Archive("", "mare", 0xd06ac941694b08eb9594080f7e9fb95d)),
