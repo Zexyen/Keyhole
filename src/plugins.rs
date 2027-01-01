@@ -15,6 +15,7 @@ pub fn game(exe: &Path) -> Option<&'static str> {
 /// The game menu leaves one of these files in the game folder while that setting is on.
 pub const ULTRAWIDE: &str = "keyhole-ultrawide.txt";
 pub const SKIP_INTROS: &str = "keyhole-skip-intros.txt";
+pub const CUTSCENES: &str = "keyhole-60fps-cutscenes.txt";
 
 pub fn is_on(root: &Path, setting: &str) -> bool {
     root.join(setting).is_file()

@@ -3,14 +3,14 @@
 //! only changes the checks for that. It's found by its bytes, so other releases should work if that code didn't change.
 
 /// The code to look for, where `??` is any byte, then how far into it the change goes and what to write there.
-type Change = (&'static str, usize, &'static [u8]);
+pub type Change = (&'static str, usize, &'static [u8]);
 
-const JMP: &[u8] = &[0xeb];
-const NOP_2: &[u8] = &[0x66, 0x90];
+pub const JMP: &[u8] = &[0xeb];
+pub const NOP_2: &[u8] = &[0x66, 0x90];
 const NOP_5: &[u8] = &[0x0f, 0x1f, 0x44, 0, 0];
 const NOP_6: &[u8] = &[0x66, 0x0f, 0x1f, 0x44, 0, 0];
 
-fn changes(game: &str) -> &'static [Change] {
+pub fn changes(game: &str) -> &'static [Change] {
     match game {
         // The title goes through numbered steps. 3 loads the first logo and 0x17 the menu.
         "kh1" => &[("ba dc 00 00 00 b9 cc 01 00 00 e8 ?? ?? ?? ?? c7 05 ?? ?? ?? ?? 03 00 00 00 e9", 21, &[0x17])],
@@ -47,7 +47,7 @@ fn changes(game: &str) -> &'static [Change] {
 }
 
 /// What to write where in the game's loaded exe. Nothing unless all of it is there exactly once.
-pub fn find(image: &[u8], game: &str) -> Option<Vec<(usize, &'static [u8])>> {
+pub fn find(image: &[u8], changes: &[Change]) -> Option<Vec<(usize, &'static [u8])>> {
     let int = |o: usize| crate::pkg::i32_at(image, o).map(|n| n as u32 as usize);
     let pe = int(0x3c)?;
     // Only the code. Birth by Sleep has 270 MB of memory after it.
@@ -59,7 +59,7 @@ pub fn find(image: &[u8], game: &str) -> Option<Vec<(usize, &'static [u8])>> {
         let mut found = code.windows(bytes.len()).enumerate().filter(|(_, w)| same(&w)).map(|(i, _)| start + i + at);
         found.next().filter(|_| found.next().is_none()).map(|i| (i, *new))
     };
-    changes(game).iter().map(place).collect()
+    changes.iter().map(place).collect()
 }
 
 #[cfg(test)]
@@ -78,15 +78,15 @@ mod tests {
 
     #[test]
     fn changes_all_or_nothing() {
-        for g in &crate::games::GAMES {
+        for (g, changes) in crate::games::GAMES.iter().flat_map(|g| [(g, changes(g.id)), (g, crate::cutscenes::changes(g.id))]) {
             let code = |c: &Change| c.0.split(' ').map(|b| u8::from_str_radix(b, 16).unwrap_or(0x5a)).collect::<Vec<_>>();
-            let all: Vec<_> = changes(g.id).iter().map(code).collect();
-            let found = find(&exe(&all.concat()), g.id).unwrap();
+            let all: Vec<_> = changes.iter().map(code).collect();
+            let found = find(&exe(&all.concat()), changes).unwrap();
             assert!(!found.is_empty() && found.len() == all.len(), "{}", g.id);
-            assert_eq!(found[0].0, 0x100 + changes(g.id)[0].1);
-            assert_eq!(find(&exe(&all[1..].concat()), g.id), None, "one is missing");
-            assert_eq!(find(&exe(&[all.concat(), all[0].clone()].concat()), g.id), None, "one is there twice");
+            assert_eq!(found[0].0, 0x100 + changes[0].1);
+            assert_eq!(find(&exe(&all[1..].concat()), changes), None, "one is missing");
+            assert_eq!(find(&exe(&[all.concat(), all[0].clone()].concat()), changes), None, "one is there twice");
         }
-        assert_eq!(find(b"MZ", "kh2"), None);
+        assert_eq!(find(b"MZ", changes("kh2")), None);
     }
 }

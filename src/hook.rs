@@ -1,4 +1,4 @@
-use crate::{intro, plugins};
+use crate::{cutscenes, intro, plugins};
 use crate::vfs::Vfs;
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::File;
@@ -179,12 +179,12 @@ unsafe fn start_plugins(base: *mut u8, root: &Path, game: &str, log: &dyn Fn(&st
 }
 
 /// Before the plugins, as those may change the same code and this only knows the original.
-unsafe fn skip_intros(base: *mut u8, game: &str, log: &dyn Fn(&str)) {
+unsafe fn change(base: *mut u8, changes: &[intro::Change], what: &str, log: &dyn Fn(&str)) {
     unsafe {
         let pe = base.add(0x3c).cast::<u32>().read_unaligned() as usize;
         let size = base.add(pe + 80).cast::<u32>().read_unaligned() as usize;
-        let Some(changes) = intro::find(std::slice::from_raw_parts(base, size), game) else {
-            return log("the intro is not skipped: this version of the game is not supported");
+        let Some(changes) = intro::find(std::slice::from_raw_parts(base, size), changes) else {
+            return log(&format!("{what}: no, this version of the game is not supported"));
         };
         for (at, new) in changes {
             let (at, mut old) = (base.add(at), 0);
@@ -192,7 +192,7 @@ unsafe fn skip_intros(base: *mut u8, game: &str, log: &dyn Fn(&str)) {
             at.copy_from_nonoverlapping(new.as_ptr(), new.len());
             VirtualProtect(at.cast(), new.len(), old, &mut old);
         }
-        log("the intro is skipped");
+        log(&format!("{what}: yes"));
     }
 }
 
@@ -232,7 +232,10 @@ unsafe fn install() -> Option<()> {
         }
         if let Some(game) = plugins::game(&exe) {
             if plugins::is_on(root, plugins::SKIP_INTROS) {
-                skip_intros(base, game, log);
+                change(base, intro::changes(game), "skip the intro", log);
+            }
+            if plugins::is_on(root, plugins::CUTSCENES) {
+                change(base, cutscenes::changes(game), "cutscenes at 60 FPS", log);
             }
             start_plugins(base, root, game, log);
         }
