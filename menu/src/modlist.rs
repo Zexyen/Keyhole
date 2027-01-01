@@ -187,7 +187,7 @@ mod tests {
             m
         };
         assert_eq!(open(4).game.id, "bbs");
-        // A movie, a game that isn't there, and something that isn't a game.
+        // Melon Mix, a game that isn't there, and something that isn't a game.
         for item in [2, 6, 9, 99] {
             assert_eq!(open(item).game.id, "kh1");
         }

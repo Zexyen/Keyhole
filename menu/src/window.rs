@@ -1,7 +1,7 @@
 //! The window. What it shows is drawn as one picture, and ordinary buttons on top of it show their part of that, so the
 //! keyboard, the mouse and screen readers work with it.
 use crate::art::{self, Art, Frame};
-use crate::collections::{self, COLLECTIONS, ITEMS, Item, MODS, ORIGINAL, QUIT};
+use crate::collections::{self, COLLECTIONS, ITEMS, Item, MELON, MODS, ORIGINAL, QUIT};
 use crate::modlist::{Mods, ROWS};
 use crate::pad::{DOWN, LEFT, Pad, Press, RIGHT, UP};
 use crate::settings::{Config, SETTINGS};
@@ -9,12 +9,13 @@ use crate::sound::{self, Sound, Sounds};
 use crate::places;
 use crate::player::Player;
 use dinput8::pkg::Archives;
+use keyhole_manager::mods::{MELON_FILES, Res, install_melon};
 use keyhole_manager::update;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
@@ -165,6 +166,11 @@ struct View {
     /// The version of Keyhole that is newer than this one.
     update: Option<String>,
     newer: Receiver<Option<String>>,
+    /// The folder Melon Mix goes in, and its download while that's running.
+    remix: PathBuf,
+    melon: Option<Receiver<Res<()>>>,
+    /// What Melon Mix is doing or still needs.
+    status: String,
     sounds: Option<Sounds>,
     music: Player,
     /// What is playing, as Windows reads it from here until it's done.
@@ -231,10 +237,14 @@ impl View {
             let (tx, newer) = channel();
             std::thread::spawn(move || tx.send(update::newer()));
             let folders = folders.map(|f| f.map(Path::to_path_buf));
+            let remix = folders[0].clone().unwrap_or_default();
             Some(Self {
                 mods: Mods::new(folders.clone(), item),
                 update: None,
                 newer,
+                remix,
+                melon: None,
+                status: String::new(),
                 rows,
                 headings,
                 row,
@@ -309,6 +319,41 @@ impl View {
             self.playing = wav;
             PlaySoundW(self.playing.as_ptr().cast(), null_mut(), SND_MEMORY | SND_NODEFAULT | if wait { SND_SYNC } else { SND_ASYNC });
         }
+    }
+
+    /// Whether Melon Mix can start. Otherwise it's downloaded, or the status says what's missing.
+    fn melon_ready(&mut self) -> bool {
+        if self.melon.is_some() {
+            return false;
+        }
+        let [exe, rom] = MELON_FILES.map(|f| self.remix.join(f).is_file());
+        if !exe {
+            let (tx, rx) = channel();
+            let folder = self.remix.clone();
+            // Melon Mix's own exe looks for this to know that it's in Wine.
+            let linux = Path::new(r"C:\windows\system32\winepath.exe").exists();
+            std::thread::spawn(move || tx.send(install_melon(&folder, linux)));
+            (self.melon, self.status) = (Some(rx), "Downloading Melon Mix, this can take a few minutes...".into());
+        } else if !rom {
+            self.status = format!("Put your ROM at {}", MELON_FILES[1]);
+        }
+        exe && rom
+    }
+
+    /// How the download went, if it just ended.
+    fn melon_finished(&mut self) -> Option<Res<()>> {
+        let result = match self.melon.as_ref()?.try_recv() {
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Err("The download stopped unexpectedly".into()),
+            Ok(result) => result,
+        };
+        self.melon = None;
+        self.status.clear();
+        // Not started right away, as they can be doing something else by now.
+        if result.is_ok() && self.melon_ready() {
+            self.status = "Melon Mix is installed, select it again to play".into();
+        }
+        Some(result)
     }
 
     /// The name of a button and what's on its right.
@@ -451,8 +496,10 @@ impl View {
             List::Mods => ("Mods", vec![("The higher one wins", 194.0)], 16.0, 16.0),
         };
         self.text(title, at(self, 30.0, 38.0), 30.0, 700, BRIGHT, DT_LEFT);
-        if let Some(version) = self.update.as_ref().filter(|_| list == List::Games) {
-            self.text(&format!("Keyhole v{version} is out, update it in the mod manager"), at(self, 691.0, 20.0), 14.0, 700, accent, DT_LEFT);
+        if list == List::Games {
+            let update = self.update.as_ref().map(|v| format!("Keyhole v{v} is out, update it in the mod manager"));
+            let text = if self.status.is_empty() { update.unwrap_or_default() } else { self.status.clone() };
+            self.text(&text, at(self, 691.0, 20.0), 14.0, 700, accent, DT_LEFT);
         }
         if list == List::Mods {
             self.details(mod_line(selected).unwrap_or(0), accent);
@@ -769,6 +816,10 @@ fn pick(window: HWND) {
         (List::Games, i) if ITEMS[i].code == collections::SETTINGS => open_settings(window),
         (List::Games, i) if ITEMS[i].code == MODS => open_mods(window),
         (List::Games, i) if ITEMS[i].code == QUIT => back(window),
+        (List::Games, i) if ITEMS[i].code == MELON && !VIEW.with_borrow_mut(|v| v.as_mut().unwrap().melon_ready()) => {
+            play(Sound::Click, false);
+            redraw(window);
+        }
         (List::Games, i) => close(window, i),
         (List::Settings, BINDINGS) => original(window),
         (List::Settings, BACK) | (List::Mods, LEAVE) => back(window),
@@ -886,6 +937,9 @@ unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                         let v = v.as_mut().unwrap();
                         v.selected = id;
                         v.mods.forget_message();
+                        if v.melon.is_none() {
+                            v.status.clear();
+                        }
                         mod_line(id).is_some_and(|i| v.mods.show(i))
                     });
                     if scrolled { arrange(window) } else { redraw(window) }
@@ -895,16 +949,19 @@ unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 _ => (),
             },
             WM_TIMER => {
-                let (finished, newer) = VIEW.with_borrow_mut(|v| {
+                let (finished, newer, melon) = VIEW.with_borrow_mut(|v| {
                     let v = v.as_mut().unwrap();
                     let newer = v.newer.try_recv().ok().flatten();
                     v.update = newer.clone().or(v.update.take());
-                    (v.mods.finished(), newer.is_some())
+                    (v.mods.finished(), newer.is_some(), v.melon_finished())
                 });
                 if finished {
                     arrange(window);
-                } else if newer {
+                } else if newer || melon.is_some() {
                     redraw(window);
+                }
+                if let Some(Err(e)) = melon {
+                    error(&e);
                 }
                 // A controller that drops out for a moment hasn't let go of its buttons, otherwise they'd count again.
                 let press = buttons().and_then(|b| PAD.lock().unwrap().press(b, GetTickCount64()));

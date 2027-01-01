@@ -127,9 +127,24 @@ starts that one and the game opens right away. That way Steam still syncs its sa
 prefix. Both have to be in the same Steam library for this.
 
 It works with a keyboard, a mouse and controllers that Windows or Steam Input treats as an Xbox controller, and shows the
-buttons of the one you used last. Quitting a game to the menu brings you back to it. The movies (358/2 Days, Re:coded and
+buttons of the one you used last. Quitting a game to the menu brings you back to it. The movies (Re:coded and
 χ Back Cover), the credits, the key bindings and the button calibration are part of the original menus, so picking one of
 those opens the original.
+
+"Melon Mix" is in the place of the 358/2 Days movie, and starts the real game in
+[Melon Mix](https://github.com/vitor251093/KHMelonMix). The movie is still in "Original menu".
+
+1. Select "Melon Mix". The first time, it downloads Melon Mix from its GitHub releases to `Image/melon` in the folder of
+   HD 1.5+2.5. That's 127 MB on Linux and 18 MB on Windows.
+2. Copy your own dump of the 358/2 Days cartridge to `Image/melon/roms/days.nds`. Keyhole doesn't come with the game and
+   can't download it.
+3. Select "Melon Mix" again.
+
+- Leaving the menu stops the download, and it starts over the next time.
+- It gets v0.9.3, the version this was made for. If there's already a `MelonMix.exe` in `Image/melon`, that one is used. To
+  update, replace it with a newer one, and on Linux `MelonMix.AppImage` too.
+- Don't replace `KINGDOM HEARTS HD 1.5+2.5 Launcher.exe` like Melon Mix's own guide says, as that's where Keyhole's menu is.
+- Quitting Melon Mix closes the collection instead of going back to the menu.
 
 "Settings" changes the display, sound and controller settings that the games share. A change is saved right away and
 counts from the next game you start. Each collection has its own settings, so what you change is also passed on to the

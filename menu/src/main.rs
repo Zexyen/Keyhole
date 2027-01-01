@@ -27,7 +27,7 @@ fn replace(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn main() {
-    use collections::{COLLECTIONS, ITEMS, ORIGINAL, QUIT, leave_start, neighbor, take_start};
+    use collections::{COLLECTIONS, ITEMS, MELON, ORIGINAL, QUIT, leave_start, neighbor, take_start};
     use std::{env, fs, process::Command};
     let Some((home, memory)) = COLLECTIONS.iter().enumerate().find_map(|(i, c)| Some((i, window::shared_memory(c.memory)?))) else {
         return window::error("Start the collection from Steam. This menu can't start games by itself.");
@@ -50,6 +50,14 @@ fn main() {
         let asked = other.ok_or("it's gone".into()).and_then(|o| leave_start(&o, place).map_err(|e| e.to_string()));
         if let Err(e) = asked.and_then(|()| window::open(&format!("steam://rungameid/{}", COLLECTIONS[home].app))) {
             window::error(&format!("{} did not start: {e}", item.title));
+        }
+        return;
+    }
+    if item.code == MELON {
+        let [melon, rom] = keyhole_manager::mods::MELON_FILES;
+        // It looks for the collection's movies, and on Linux for its AppImage, from the folder it's started in.
+        if let Err(e) = Command::new(here.join(melon)).args(["-f", rom]).current_dir(here).status() {
+            window::error(&format!("Melon Mix did not start: {e}"));
         }
         return;
     }
