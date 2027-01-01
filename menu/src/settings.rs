@@ -1,6 +1,6 @@
 //! The settings all games of a collection share, which both collections keep in the same way. They read the file again each time one starts.
 use crate::{collections, replace};
-use dinput8::plugins::{SKIP_INTROS, ULTRAWIDE, is_on, turn};
+use dinput8::plugins::{CUTSCENES, SKIP_INTROS, ULTRAWIDE, is_on, turn};
 use std::path::{Path, PathBuf};
 
 pub enum Kind {
@@ -40,12 +40,13 @@ const BORDERLESS: i16 = 1;
 const WINDOWED: i16 = 2;
 
 /// Found in the original's own code for its defaults, and by changing the file and looking at what the original shows.
-pub const SETTINGS: [Setting; 17] = [
+pub const SETTINGS: [Setting; 18] = [
     setting("Screen mode", MODE, Kind::List(&[("Fullscreen", 0), ("Borderless", BORDERLESS), ("Windowed", WINDOWED)])),
     setting("Resolution", SIZE, Kind::Size),
     setting("Ultrawide", 0, Kind::Own(ULTRAWIDE)),
     setting("Skip intros", 0, Kind::Own(SKIP_INTROS)),
     setting("Frame rate", 0x1e, Kind::List(&[("30", 0), ("60", 1), ("120", 2), ("Unlocked", 3)])),
+    setting("60 FPS cutscenes", 0, Kind::Own(CUTSCENES)),
     setting("V-Sync", 0x22, Kind::List(&[("Off", 0), ("On", 1)])),
     setting("Brightness", 0x20, Kind::Number(-50, 50)),
     setting("Color filter", FILTER, Kind::List(&[("Off", 0), ("Protanopia", 1), ("Deuteranopia", 2), ("Tritanopia", 3)])),
@@ -262,7 +263,7 @@ mod tests {
         c.change(by("Screen mode"), true).unwrap();
         // These aren't in the file, so they're turned on in the other collection right away.
         let saved = std::fs::read(&path).unwrap();
-        for (name, file) in [("Ultrawide", ULTRAWIDE), ("Skip intros", SKIP_INTROS)] {
+        for (name, file) in [("Ultrawide", ULTRAWIDE), ("Skip intros", SKIP_INTROS), ("60 FPS cutscenes", CUTSCENES)] {
             assert_eq!(c.value(by(name)), "Off");
             assert_eq!(c.change(by(name), true), Ok(true));
             assert!(c.value(by(name)).starts_with("On") && is_on(&home, file) && is_on(&here, file));

@@ -154,6 +154,19 @@ it. It works in every game the menu starts except 0.2 Birth by Sleep, and it's o
 - Without Keyhole's menu, put an empty file called `keyhole-skip-intros.txt` in the game folder to turn it on.
 - If nothing is skipped, `keyhole.log` in the game folder says why.
 
+"60 FPS cutscenes" plays the cutscenes that the games draw themselves at 60 FPS, where they normally drop to 30. It works in
+every game the menu starts except 0.2 Birth by Sleep, and it's off until you turn it on.
+
+- Set "Frame rate" to "60" or higher, as cutscenes stay at 30 if that's what you chose there. Above 60, only the camera can
+  get smoother.
+- Movies stay at 30, as that's how they were recorded. Most of Re:Chain of Memories' cutscenes are movies.
+- Kingdom Hearts' cutscenes get slightly shorter, about 0.1 seconds at some of the cuts between shots.
+- Only the first cutscenes of each game were compared with the original. In Re:Chain of Memories, those were movies
+  or already ran at 60, so the setting isn't confirmed to do anything there.
+- It needs "Set up" and the launch option like "Skip intros", and turning the menu off turns this off too.
+- Without Keyhole's menu, put an empty file called `keyhole-60fps-cutscenes.txt` in the game folder to turn it on.
+- Don't use it together with another mod that unlocks the cutscenes, such as ReFined.
+
 About the menu itself:
 
 - It's only for the Steam versions, not for Epic.

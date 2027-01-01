@@ -129,6 +129,10 @@ button or come back to the title, so the DLL changes one or two checks in the ga
 them by the bytes of the code around them, and changes nothing if it doesn't find them all. Code:
 [`src/intro.rs`](../src/intro.rs)
 
+"60 FPS cutscenes" does the same with `keyhole-60fps-cutscenes.txt`. The games ask for 30 FPS when a cutscene starts, but
+they can scale its speed to any frame rate up to 60. The DLL makes them ask for the frame rate from the settings instead.
+Code: [`src/cutscenes.rs`](../src/cutscenes.rs)
+
 Code: [`menu/src/main.rs`](../menu/src/main.rs), [`menu/src/collections.rs`](../menu/src/collections.rs)
 
 ## Compared to OpenKH
