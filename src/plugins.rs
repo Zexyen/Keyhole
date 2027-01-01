@@ -64,9 +64,9 @@ pub fn stage(mods: &Path, game: &str, to: &Path, log: &dyn Fn(&str)) -> io::Resu
             fs::remove_file(p)?;
         }
     }
-    // It doesn't know Re:Chain of Memories. It goes before the mods, so a copy someone installed as a mod replaces this
-    // one instead of both changing the same code.
-    if game != "recom" && mods.parent().is_some_and(|root| is_on(root, ULTRAWIDE)) {
+    // It goes before the mods, so a copy someone installed as a mod replaces this one instead of both changing the same
+    // code.
+    if mods.parent().is_some_and(|root| is_on(root, ULTRAWIDE)) {
         let dll = to.join("dll");
         let copy = || fs::create_dir_all(&dll).and_then(|()| fs::write(dll.join("ultrawide.dll"), include_bytes!("ultrawide.dll")));
         if let Err(e) = copy() {
@@ -190,7 +190,7 @@ mod tests {
     }
 
     #[test]
-    fn ultrawide_is_for_every_game_it_knows() {
+    fn ultrawide_is_for_every_game() {
         let t = std::env::temp_dir().join(format!("keyhole-ultrawide-{}", std::process::id()));
         let run = |game: &str| {
             stage(&t.join("mods"), game, &t.join(game), &|_| ()).unwrap();
@@ -201,10 +201,9 @@ mod tests {
         turn(&t, ULTRAWIDE, false).unwrap();
         assert!(run("kh1").is_none());
         turn(&t, ULTRAWIDE, true).unwrap();
-        for game in ["kh1", "bbs", "kh3d"] {
+        for game in ["kh1", "recom", "bbs", "kh3d"] {
             assert!(run(game).is_some_and(|d| d.starts_with(b"MZ")), "{game}");
         }
-        assert!(run("recom").is_none());
         assert_eq!(run("kh2").unwrap(), b"own", "the mod someone installed wins");
         turn(&t, ULTRAWIDE, false).unwrap();
         assert!(run("kh1").is_none() && run("kh2").is_some());
