@@ -144,7 +144,29 @@ pub fn save_order<'a>(mods: &Path, names: impl Iterator<Item = &'a str>) -> Res<
     replace(&mods.join(ORDER), names.map(|n| format!("{n}\n")).collect::<String>().as_bytes())
 }
 
+/// Wine renames and deletes the folder a link points at instead of the link.
+#[cfg(windows)]
+fn is_wine_link(dir: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+    let marked = |m: fs::Metadata| m.file_attributes() & REPARSE_POINT != 0;
+    // Wine only marks links when it lists the folder they're in. Windows marks them both ways, and handles them well.
+    let mut listed = dir.parent().and_then(|p| fs::read_dir(p).ok()).into_iter().flatten().flatten();
+    let entry = listed.find(|e| Some(&*e.file_name()) == dir.file_name()).and_then(|e| e.metadata().ok());
+    entry.is_some_and(marked) && !dir.symlink_metadata().is_ok_and(marked)
+}
+
+#[cfg(not(windows))]
+fn is_wine_link(_: &Path) -> bool {
+    false
+}
+
+fn refuse_wine_link(m: &Mod) -> Res<()> {
+    if is_wine_link(&m.dir) { Err(format!("{} is a link, which only the Linux version of the mod manager can change", m.name)) } else { Ok(()) }
+}
+
 pub fn set_enabled(m: &Mod, on: bool) -> Res<()> {
+    refuse_wine_link(m)?;
     let to = m.dir.with_file_name(if on { m.name.clone() } else { format!("_{}", m.name) });
     // Renaming over a link would silently replace it.
     if to.symlink_metadata().is_ok() {
@@ -394,11 +416,12 @@ pub fn import(mods: &Path, game: &Game, code: &str, mut zip: Option<ZipArchive<F
 
 /// A linked mod only loses its link.
 pub fn remove(m: &Mod) -> Res<()> {
+    refuse_wine_link(m)?;
     at(&m.dir, fs::remove_dir_all(&m.dir))
 }
 
 /// Author and repository from `author/repo` or a GitHub link.
-fn repo(input: &str) -> Option<(&str, &str)> {
+pub fn repo(input: &str) -> Option<(&str, &str)> {
     let s = input.trim().trim_end_matches('/');
     let s = s.strip_prefix("https://github.com/").unwrap_or(s);
     let (author, name) = s.strip_suffix(".git").unwrap_or(s).split_once('/')?;
@@ -698,7 +721,7 @@ fn split_list(mods: &Path) -> Res<()> {
         let Ok((_, games)) = read_about(&dir) else { continue };
         let [game] = games[..] else { continue };
         // A relative link would point nowhere from another folder.
-        if game.id == "kh2" || dir.read_link().is_ok_and(|to| to.is_relative()) {
+        if game.id == "kh2" || dir.read_link().is_ok_and(|to| to.is_relative()) || is_wine_link(&dir) {
             continue;
         }
         let list = list_dir(mods, game.id);

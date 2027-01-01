@@ -1918,6 +1918,7 @@ name = "keyhole-menu"
 version = "0.1.11"
 dependencies = [
  "keyhole",
+ "keyhole-manager",
  "symphonia",
  "windows-sys 0.61.2",
 ]

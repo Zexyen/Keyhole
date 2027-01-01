@@ -1,16 +1,15 @@
 #![windows_subsystem = "windows"]
 mod icons;
 mod kde;
-mod mods;
 mod pad;
 mod play;
-mod update;
 
 use dinput8::games::{GAMES, Game};
 use dinput8::overlay::list_dir;
 use eframe::egui::{self, Align, Button, Color32, FocusDirection, Id, Key, Layout, Response, RichText, ScrollArea, Stroke, StrokeKind, TextEdit, Theme, ThemePreference, Visuals, vec2};
 use icons::Icons;
-use mods::{Mod, Preset, RELEASES, is_game, release};
+use keyhole_manager::mods::{self, Mod, Preset, RELEASES, is_game, release};
+use keyhole_manager::update;
 use pad::Pad;
 use std::path::PathBuf;
 use std::process::{Child, Command};
@@ -226,7 +225,10 @@ impl Manager {
         let (dll, menu) = (shipped("dinput8.dll"), shipped("keyhole-menu.exe"));
         let mut m = Self::new(last.unwrap_or(kh2), [folder(kh2), folder(kh3d)], dll, menu, pad::listen(cc.egui_ctx.clone()));
         if update::app().is_some() {
-            m.newer = Some(background(&cc.egui_ctx, update::newer));
+            m.newer = Some(background(&cc.egui_ctx, || {
+                update::clean_up();
+                update::newer()
+            }));
         }
         m
     }

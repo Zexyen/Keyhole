@@ -1,23 +1,27 @@
 //! The window. What it shows is drawn as one picture, and ordinary buttons on top of it show their part of that, so the
 //! keyboard, the mouse and screen readers work with it.
 use crate::art::{self, Art, Frame};
-use crate::collections::{self, COLLECTIONS, ITEMS, Item, ORIGINAL, QUIT};
+use crate::collections::{self, COLLECTIONS, ITEMS, Item, MODS, ORIGINAL, QUIT};
+use crate::modlist::{Mods, ROWS};
 use crate::pad::{DOWN, LEFT, Pad, Press, RIGHT, UP};
 use crate::settings::{Config, SETTINGS};
 use crate::sound::{self, Sound, Sounds};
 use crate::places;
 use crate::player::Player;
 use dinput8::pkg::Archives;
+use keyhole_manager::update;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::Mutex;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use windows_sys::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
+use windows_sys::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile, OpenFileMappingW};
+use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, GlobalLock, GlobalSize, GlobalUnlock, MapViewOfFile, OpenFileMappingW};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
@@ -41,6 +45,16 @@ const BINDINGS: usize = SETTINGS.len();
 const BACK: usize = BINDINGS + 1;
 /// How wide the value of a setting is, with its arrows.
 const VALUE: f32 = 210.0;
+/// The ids of the lines with the mods, which come after everything else as their number changes.
+const FIRST_MOD: i32 = 300;
+/// The lines above the mods.
+const GAME: usize = 0;
+const INSTALL: usize = 1;
+const UPDATE: usize = 2;
+const LEAVE: usize = 3;
+const ABOVE: usize = 4;
+/// How wide the switch of a mod is, with the arrows that move it.
+const SWITCH: f32 = 110.0;
 
 // Where the icons are on their sheet: confirm and cancel for each kind of controller, and its left button.
 const PAD_ICONS: [[(usize, usize); 3]; 3] =
@@ -59,6 +73,14 @@ static PAD: Mutex<Pad> = Mutex::new(Pad::new());
 static SWITCHED: AtomicU64 = AtomicU64::new(0);
 thread_local! {
     static VIEW: RefCell<Option<View>> = const { RefCell::new(None) };
+}
+
+/// What the window can show, each with its own buttons.
+#[derive(Clone, Copy, PartialEq)]
+enum List {
+    Games,
+    Settings,
+    Mods,
 }
 
 fn wide(text: &str) -> Vec<u16> {
@@ -139,6 +161,10 @@ struct View {
     art: Option<Art>,
     icons: Option<Art>,
     config: Option<Config>,
+    mods: Mods,
+    /// The version of Keyhole that is newer than this one.
+    update: Option<String>,
+    newer: Receiver<Option<String>>,
     sounds: Option<Sounds>,
     music: Player,
     /// What is playing, as Windows reads it from here until it's done.
@@ -149,13 +175,32 @@ struct View {
     pad: bool,
 }
 
-/// Where the button with this id is in its list, and whether that's the list of settings.
-fn line(id: i32) -> (bool, usize) {
-    if id >= FIRST_SETTING { (true, (id - FIRST_SETTING) as usize) } else { (false, (id - FIRST).max(0) as usize) }
+/// Which list the button with this id is in, and where.
+fn line(id: i32) -> (List, usize) {
+    match id {
+        FIRST_MOD.. => (List::Mods, (id - FIRST_MOD) as usize),
+        FIRST_SETTING.. => (List::Settings, (id - FIRST_SETTING) as usize),
+        _ => (List::Games, (id - FIRST).max(0) as usize),
+    }
+}
+
+/// The mod that the button with this id is for.
+fn mod_line(id: i32) -> Option<usize> {
+    let (list, i) = line(id);
+    i.checked_sub(ABOVE).filter(|_| list == List::Mods)
+}
+
+/// The arrows of a line, and how wide its value is with them.
+fn arrows(id: i32) -> Option<(f32, [&'static str; 2])> {
+    match line(id) {
+        (List::Settings, 0..BINDINGS) | (List::Mods, GAME) => Some((VALUE, ["\u{2039}", "\u{203a}"])),
+        (List::Mods, ABOVE..) => Some((SWITCH, ["\u{25b2}", "\u{25bc}"])),
+        _ => None,
+    }
 }
 
 impl View {
-    fn new(home: usize, here: &Path, other: Option<PathBuf>, width: usize, height: usize) -> Option<Self> {
+    fn new(home: usize, here: &Path, other: Option<PathBuf>, item: usize, width: usize, height: usize) -> Option<Self> {
         unsafe {
             let dc = CreateCompatibleDC(null_mut());
             let mut info: BITMAPINFO = std::mem::zeroed();
@@ -183,7 +228,13 @@ impl View {
             if let Some(config) = &mut config {
                 config.other = other.clone();
             }
+            let (tx, newer) = channel();
+            std::thread::spawn(move || tx.send(update::newer()));
+            let folders = folders.map(|f| f.map(Path::to_path_buf));
             Some(Self {
+                mods: Mods::new(folders.clone(), item),
+                update: None,
+                newer,
                 rows,
                 headings,
                 row,
@@ -195,7 +246,7 @@ impl View {
                 icons: archives[home].as_ref().and_then(art::icons),
                 sounds: archives[home].as_ref().and_then(sound::read),
                 archives,
-                music: Player::new(folders.map(|f| f.map(Path::to_path_buf)), config.as_ref().map_or(1.0, Config::music)),
+                music: Player::new(folders, config.as_ref().map_or(1.0, Config::music)),
                 game: &ITEMS[0],
                 art: None,
                 config,
@@ -222,16 +273,29 @@ impl View {
         (part, left(part.1, frame))
     }
 
+    /// How wide a list is. The mods get the whole screen, with what the selected one is about next to them.
+    fn edge(&self, list: List, game: &Item) -> usize {
+        if list == List::Mods { self.width * 3 / 5 } else { self.split(game).1 }
+    }
+
     /// Where a button goes.
     fn place(&self, id: i32) -> RECT {
         let (y, height) = match line(id) {
-            (false, i) => (self.rows.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1), self.row - 2.0),
-            (true, i) => {
+            (List::Games, i) => (self.rows.iter().find(|r| r.0 == i).map_or(0.0, |r| r.1), self.row - 2.0),
+            (List::Settings, i) => {
                 let gap = [10, 14, BINDINGS].iter().filter(|start| i >= **start).count();
                 (108.0 + 23.5 * i as f32 + [0.0, 29.0, 58.0, 72.0][gap], 23.0)
             }
+            (List::Mods, i @ 0..ABOVE) => (84.0 + 25.0 * i as f32, 24.0),
+            (List::Mods, i) => match (i - ABOVE).checked_sub(self.mods.top) {
+                Some(row @ 0..ROWS) => (220.0 + 25.0 * row as f32, 24.0),
+                // Below the screen. It can't be hidden, as then the focus couldn't get there.
+                _ => (self.height as f32 / self.unit, 24.0),
+            },
         };
-        let right = self.px(700.0).min(self.split(&ITEMS[0]).1 as i32 - self.px(24.0));
+        let list = line(id).0;
+        let most = if list == List::Mods { self.width as i32 } else { self.px(700.0) };
+        let right = most.min(self.edge(list, &ITEMS[0]) as i32 - self.px(24.0));
         RECT { left: self.px(38.0), top: self.px(y), right, bottom: self.px(y + height) }
     }
 
@@ -248,13 +312,23 @@ impl View {
     }
 
     /// The name of a button and what's on its right.
-    fn label(&self, id: i32) -> (&'static str, String) {
+    fn label(&self, id: i32) -> (&str, String) {
         match line(id) {
-            (false, i) => (ITEMS[i].title, ITEMS[i].note.into()),
-            (true, BINDINGS) => ("Key bindings and calibration", "Original menu".into()),
-            (true, BACK) => ("Back", String::new()),
-            (true, i) => (SETTINGS[i].name, self.config.as_ref().map_or(String::new(), |c| c.value(&SETTINGS[i]))),
+            (List::Games, i) => (ITEMS[i].title, ITEMS[i].note.into()),
+            (List::Settings, BINDINGS) => ("Key bindings and calibration", "Original menu".into()),
+            (List::Settings, BACK) | (List::Mods, LEAVE) => ("Back", String::new()),
+            (List::Settings, i) => (SETTINGS[i].name, self.config.as_ref().map_or(String::new(), |c| c.value(&SETTINGS[i]))),
+            (List::Mods, GAME) => ("Game", self.mods.game.title.into()),
+            (List::Mods, INSTALL) => ("Install", "From a copied GitHub link".into()),
+            (List::Mods, UPDATE) => ("Update all", String::new()),
+            (List::Mods, i) => self.mods.list.get(i - ABOVE).map_or(("", String::new()), |m| (&m.title, if m.on { "On" } else { "Off" }.into())),
         }
+    }
+
+    /// What a button is called for screen readers.
+    fn name(&self, id: i32) -> Vec<u16> {
+        let (title, value) = self.label(id);
+        wide(format!("{title} {value}").trim())
     }
 
     fn canvas(&mut self) -> &mut [u32] {
@@ -265,7 +339,8 @@ impl View {
         }
     }
 
-    fn text(&self, text: &str, place: RECT, size: f32, weight: i32, color: u32, align: u32) -> i32 {
+    /// Returns the room it took.
+    fn text(&self, text: &str, place: RECT, size: f32, weight: i32, color: u32, align: u32) -> RECT {
         unsafe {
             let (charset, quality) = (DEFAULT_CHARSET as _, ANTIALIASED_QUALITY as _);
             // Wine has no Segoe UI, it would show a serif font.
@@ -273,12 +348,12 @@ impl View {
             let old = SelectObject(self.dc, font);
             SetTextColor(self.dc, color.swap_bytes() >> 8);
             let (text, mut place) = (wide(text), place);
-            let flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
+            let flags = DT_NOPREFIX | if align & DT_WORDBREAK == 0 { DT_SINGLELINE | DT_VCENTER } else { DT_WORDBREAK | DT_EDITCONTROL };
             DrawTextW(self.dc, text.as_ptr(), -1, &mut place, flags | align | DT_END_ELLIPSIS);
             DrawTextW(self.dc, text.as_ptr(), -1, &mut place, flags | DT_CALCRECT);
             SelectObject(self.dc, old);
             DeleteObject(font);
-            place.right
+            place
         }
     }
 
@@ -293,13 +368,13 @@ impl View {
                 x += size + self.px(3.0);
             }
         } else {
-            x = self.text(name, place(x, width as i32), 15.0, 700, BRIGHT, DT_LEFT);
+            x = self.text(name, place(x, width as i32), 15.0, 700, BRIGHT, DT_LEFT).right;
         }
         self.icons = sheet;
-        self.text(does, place(x + self.px(6.0), width as i32), 15.0, 400, TEXT, DT_LEFT) + self.px(22.0)
+        self.text(does, place(x + self.px(6.0), width as i32), 15.0, 400, TEXT, DT_LEFT).right + self.px(22.0)
     }
 
-    fn hints(&mut self, settings: bool) {
+    fn hints(&mut self, list: List) {
         let (kind, swapped) = self.config.as_ref().map_or((0, false), |c| (c.icons(), c.swapped()));
         let [mut confirm, mut cancel, open] = PAD_ICONS[kind].map(|i| [i]);
         if swapped {
@@ -313,9 +388,15 @@ impl View {
         let keys = [ENTER, ESCAPE, KEY_S].map(|i| [i]);
         let [confirm, cancel, open] = if self.pad { [confirm, cancel, open] } else { keys };
         let mut x = self.px(38.0);
-        if settings {
-            let (sides, name): (&[_], _) = if self.pad { (&[PAD_SIDES[kind]], "Left/Right") } else { (&[KEY_LEFT, KEY_RIGHT], "Left/Right") };
-            x = self.hint(x, sides, name, "Change");
+        if list != List::Games {
+            let is_mod = mod_line(self.selected).is_some();
+            if list == List::Mods && arrows(self.selected).is_none() || is_mod {
+                x = self.hint(x, &confirm, names[0], if is_mod { "On/Off" } else { "Select" });
+            }
+            if list == List::Settings || arrows(self.selected).is_some() {
+                let sides: &[_] = if self.pad { &[PAD_SIDES[kind]] } else { &[KEY_LEFT, KEY_RIGHT] };
+                x = self.hint(x, sides, "Left/Right", if is_mod { "Move up/down" } else { "Change" });
+            }
             self.hint(x, &cancel, names[1], "Back");
         } else {
             x = self.hint(x, &confirm, names[0], "Play");
@@ -328,8 +409,8 @@ impl View {
 
     fn draw(&mut self, selected: i32) {
         self.selected = selected;
-        let (settings, item) = line(selected);
-        let game = ITEMS.get(item).filter(|i| !settings && i.cover.is_some());
+        let (list, item) = line(selected);
+        let game = ITEMS.get(item).filter(|i| list == List::Games && i.cover.is_some());
         if let Some(game) = game.filter(|g| self.art.is_none() || !std::ptr::eq(self.game, *g)) {
             self.game = game;
             let read = |home: usize| art::cover(self.archives[home].as_ref()?, game.cover.as_ref()?.name, &COLLECTIONS[home].frame);
@@ -337,7 +418,7 @@ impl View {
             self.music.select(item);
         }
         let accent = self.game.cover.as_ref().map_or(BRIGHT, |c| c.color);
-        let (width, height, (part, panel)) = (self.width, self.height, self.split(self.game));
+        let (width, height, part, panel) = (self.width, self.height, self.split(self.game).0, self.edge(list, self.game));
         let (bar, edge) = (self.place(selected), self.px(2.0).max(1) as usize);
         let (art, frame) = (self.art.take(), &COLLECTIONS[self.game.home.unwrap_or(0)].frame);
         let canvas = self.canvas();
@@ -352,53 +433,86 @@ impl View {
                 row[left..left + 2 * edge].fill(accent);
             }
         }
-        if let Some(art) = &art {
+        if let Some(art) = art.as_ref().filter(|_| list != List::Mods) {
             art.draw(frame, part, canvas, width, panel, width - panel);
+        }
+        if art.is_some() || list == List::Mods {
             for row in canvas.chunks_exact_mut(width) {
                 row[panel..panel + edge].fill(accent);
             }
         }
         self.art = art;
 
-        let right = self.place(FIRST).right;
+        let right = bar.right;
         let at = |v: &Self, y: f32, h: f32| RECT { left: v.px(38.0), top: v.px(y), right, bottom: v.px(y + h) };
-        self.text(if settings { "Settings" } else { "KINGDOM HEARTS" }, at(self, 30.0, 38.0), 30.0, 700, BRIGHT, DT_LEFT);
-        let (headings, size, note) = if settings {
-            (vec![("Display", 84.0), ("Sound", 348.0), ("Controls", 471.0)], 16.0, 16.0)
-        } else {
-            (self.headings.clone(), if self.row < 40.0 { 19.0 } else { 22.0 }, 14.0)
+        let (title, headings, size, note) = match list {
+            List::Games => ("KINGDOM HEARTS", self.headings.clone(), if self.row < 40.0 { 19.0 } else { 22.0 }, 14.0),
+            List::Settings => ("Settings", vec![("Display", 84.0), ("Sound", 348.0), ("Controls", 471.0)], 16.0, 16.0),
+            List::Mods => ("Mods", vec![("The higher one wins", 194.0)], 16.0, 16.0),
         };
+        self.text(title, at(self, 30.0, 38.0), 30.0, 700, BRIGHT, DT_LEFT);
+        if let Some(version) = self.update.as_ref().filter(|_| list == List::Games) {
+            self.text(&format!("Keyhole v{version} is out, update it in the mod manager"), at(self, 691.0, 20.0), 14.0, 700, accent, DT_LEFT);
+        }
+        if list == List::Mods {
+            self.details(mod_line(selected).unwrap_or(0), accent);
+            self.text(self.mods.text(), at(self, 602.0, 50.0), 14.0, 400, TEXT, DT_WORDBREAK);
+        }
         for (heading, y) in headings {
             self.text(heading, at(self, y, 22.0), 13.0, 700, accent, DT_LEFT);
         }
-        for id in self.ids(settings) {
-            let i = line(id).1;
+        for id in self.ids(list) {
             let (mut place, on, (title, value)) = (self.place(id), id == selected, self.label(id));
             place.left += self.px(if on { 24.0 } else { 14.0 });
             place.right -= self.px(14.0);
+            if place.top >= height as i32 {
+                continue;
+            }
             let (color, weight) = if on { (BRIGHT, 700) } else { (TEXT, 400) };
-            self.text(title, place, size, weight, color, DT_LEFT);
-            if settings && i < BINDINGS {
-                let box_ = RECT { left: place.right - self.px(VALUE), ..place };
-                self.text(&value, box_, note, weight, color, DT_CENTER);
+            if let Some((width, [back, forward])) = arrows(id) {
+                let box_ = RECT { left: place.right - self.px(width), ..place };
+                // A mod can have a title of any length.
+                self.text(title, RECT { right: box_.left, ..place }, size, weight, color, DT_LEFT);
+                self.text(&value, box_, note, weight, if value == "Off" { QUIET } else { color }, DT_CENTER);
                 if on {
-                    self.text("\u{2039}", box_, 22.0, 700, accent, DT_LEFT);
-                    self.text("\u{203a}", box_, 22.0, 700, accent, DT_RIGHT);
+                    let size = if mod_line(id).is_some() { 14.0 } else { 22.0 };
+                    self.text(back, box_, size, 700, accent, DT_LEFT);
+                    self.text(forward, box_, size, 700, accent, DT_RIGHT);
                 }
             } else {
+                self.text(title, place, size, weight, color, DT_LEFT);
                 self.text(&value, place, note, 400, if on { TEXT } else { QUIET }, DT_RIGHT);
             }
         }
-        self.hints(settings);
+        self.hints(list);
     }
 
-    /// The buttons of one of the two lists.
-    fn ids(&self, settings: bool) -> Vec<i32> {
-        if !settings {
-            return self.rows.iter().map(|r| FIRST + r.0 as i32).collect();
+    /// What a mod is about, next to the list.
+    fn details(&self, i: usize, accent: u32) {
+        let Some(m) = self.mods.list.get(i) else { return };
+        let left = self.edge(List::Mods, self.game) as i32 + self.px(28.0);
+        let room = |top, bottom| RECT { left, top, right: self.width as i32 - self.px(28.0), bottom };
+        // A title of more than three lines would leave no room for the rest.
+        let mut y = self.text(&m.title, room(self.px(84.0), self.px(168.0)), 24.0, 700, BRIGHT, DT_WORDBREAK).bottom.min(self.px(168.0));
+        for (text, color) in [(m.author.as_ref().map(|a| format!("By {a}")), accent), ((!m.on).then(|| "Turned off".into()), QUIET)] {
+            if let Some(text) = text {
+                let top = y + self.px(4.0);
+                self.text(&text, room(top, top + self.px(20.0)), 15.0, 400, color, DT_LEFT);
+                y = top + self.px(20.0);
+            }
         }
-        let count = if self.config.is_some() { BACK as i32 + 1 } else { 0 };
-        (FIRST_SETTING..FIRST_SETTING + count).collect()
+        let about = if m.about.is_empty() { "This mod has no description." } else { &m.about };
+        self.text(about, room(y + self.px(14.0), self.px(655.0)), 16.0, 400, TEXT, DT_WORDBREAK);
+    }
+
+    /// The buttons of one of the lists.
+    fn ids(&self, list: List) -> Vec<i32> {
+        let count = |first: i32, count: usize| (first..first + count as i32).collect();
+        match list {
+            List::Games => self.rows.iter().map(|r| FIRST + r.0 as i32).collect(),
+            List::Settings => count(FIRST_SETTING, if self.config.is_some() { BACK + 1 } else { 0 }),
+            List::Mods => count(FIRST_MOD, ABOVE + self.mods.list.len()),
+        }
     }
 
     /// Copies a part of the picture to the same place in the window.
@@ -410,7 +524,7 @@ impl View {
 /// Places the items that there are below each other, closer together when there are more.
 fn lay_out(there: impl Fn(&Item) -> bool) -> (Vec<(usize, f32)>, Vec<(&'static str, f32)>, f32) {
     let items: Vec<_> = ITEMS.iter().enumerate().filter(|(_, i)| there(i)).collect();
-    let row = if items.len() > 9 { 35.0 } else { 46.0 };
+    let row = if items.len() > 10 { 35.0 } else { 46.0 };
     let (mut rows, mut headings, mut y, mut under) = (vec![], vec![], 70.0, "");
     for (i, item) in items {
         if item.heading != under {
@@ -425,6 +539,14 @@ fn lay_out(there: impl Fn(&Item) -> bool) -> (Vec<(usize, f32)>, Vec<(&'static s
         y += row;
     }
     (rows, headings, row)
+}
+
+fn add_button(window: HWND, id: i32, name: &[u16], p: RECT, more: u32) {
+    let style = WS_CHILD | WS_TABSTOP | more | (BS_OWNERDRAW | BS_NOTIFY) as u32;
+    unsafe {
+        let module = GetModuleHandleW(null());
+        CreateWindowExW(0, w!("BUTTON"), name.as_ptr(), style, p.left, p.top, p.right - p.left, p.bottom - p.top, window, id as _, module, null());
+    }
 }
 
 /// Shows the menu with the focus on an item, and returns the place of the one that was picked.
@@ -444,22 +566,19 @@ pub fn choose(home: usize, here: &Path, other: Option<PathBuf>, selected: usize)
         RegisterClassW(&class);
         let style = WS_POPUP | WS_CLIPCHILDREN;
         let window = CreateWindowExW(0, class.lpszClassName, w!("Kingdom Hearts"), style, 0, 0, width, height, null_mut(), null_mut(), module, null());
-        let view = View::new(home, here, other, width as usize, height as usize);
+        let view = View::new(home, here, other, selected, width as usize, height as usize);
         let (Some(mut view), false) = (view, window.is_null()) else {
             error("The menu's window could not be opened");
             return None;
         };
-        let (items, settings) = (view.ids(false), view.ids(true));
+        let (items, settings, mods) = (view.ids(List::Games), view.ids(List::Settings), view.ids(List::Mods));
         // The last one can be from a collection that isn't there anymore.
         let selected = Some(FIRST + selected as i32).filter(|id| items.contains(id)).unwrap_or(items[0]);
-        for id in items.iter().chain(&settings).copied() {
-            // The arrow keys move inside a group, which the first one starts. The settings are hidden until they're opened.
-            let group = if id == items[0] || id == FIRST_SETTING { WS_GROUP } else { 0 };
+        for id in items.iter().chain(&settings).chain(&mods).copied() {
+            // The arrow keys move inside a group, which the first one starts. The other lists are hidden until they're opened.
+            let group = if id == items[0] || id == FIRST_SETTING || id == FIRST_MOD { WS_GROUP } else { 0 };
             let shown = if id < FIRST_SETTING { WS_VISIBLE } else { 0 };
-            let style = WS_CHILD | shown | WS_TABSTOP | group | (BS_OWNERDRAW | BS_NOTIFY) as u32;
-            let ((title, note), p) = (view.label(id), view.place(id));
-            let name = wide(format!("{title} {note}").trim());
-            CreateWindowExW(0, w!("BUTTON"), name.as_ptr(), style, p.left, p.top, p.right - p.left, p.bottom - p.top, window, id as _, module, null());
+            add_button(window, id, &view.name(id), view.place(id), shown | group);
         }
         // For an item without a cover, so it doesn't start with an empty screen.
         view.draw(items[0]);
@@ -523,7 +642,7 @@ fn play(sound: Sound, wait: bool) {
 
 /// The keys that ordinary buttons don't know. Says whether it was one.
 fn key(window: HWND, msg: &MSG) -> bool {
-    let settings = selected() >= FIRST_SETTING;
+    let list = line(selected()).0;
     if msg.message != WM_KEYDOWN {
         return false;
     }
@@ -531,13 +650,13 @@ fn key(window: HWND, msg: &MSG) -> bool {
     // This bit means the key was already down.
     let held = msg.lParam & 1 << 30 != 0;
     match msg.wParam as u16 {
-        // Holding Escape in the settings would go back and then quit, as it repeats in the list behind them.
+        // Holding Escape in another list would go back and then quit, as it repeats in the list behind them.
         VK_ESCAPE | VK_RETURN | VK_SPACE | S if held => (),
-        VK_LEFT if settings => change(window, false),
-        VK_RIGHT if settings => change(window, true),
+        VK_LEFT if list != List::Games => change(window, false),
+        VK_RIGHT if list != List::Games => change(window, true),
         // Otherwise it would be a click, which goes by where the mouse is.
         VK_SPACE => pick(window),
-        S if !settings => open_settings(window),
+        S if list == List::Games => open_settings(window),
         _ => return false,
     }
     true
@@ -568,18 +687,53 @@ fn open_settings(window: HWND) {
     play(Sound::Open, false);
 }
 
+fn open_mods(window: HWND) {
+    VIEW.with_borrow_mut(|v| v.as_mut().unwrap().mods.open());
+    arrange(window);
+    switch(window, FIRST_MOD);
+    play(Sound::Open, false);
+}
+
+/// Makes the buttons of the mods match the list, which can have other mods in it now or have moved.
+fn arrange(window: HWND) {
+    // Windows sends messages during all of this, and those need the view too.
+    let (lines, shown) = VIEW.with_borrow(|v| {
+        let v = v.as_ref().unwrap();
+        let lines: Vec<_> = v.ids(List::Mods).into_iter().map(|id| (id, v.name(id), v.place(id))).collect();
+        (lines, line(v.selected).0 == List::Mods)
+    });
+    let end = FIRST_MOD + lines.len() as i32;
+    unsafe {
+        if selected() >= end {
+            SetFocus(GetDlgItem(window, FIRST_MOD));
+        }
+        for (id, name, p) in lines {
+            let button = GetDlgItem(window, id);
+            if button.is_null() {
+                add_button(window, id, &name, p, if shown { WS_VISIBLE } else { 0 });
+            } else {
+                SetWindowTextW(button, name.as_ptr());
+                MoveWindow(button, p.left, p.top, p.right - p.left, p.bottom - p.top, 0);
+            }
+        }
+        let gone = (end..).map(|id| GetDlgItem(window, id)).take_while(|b| !b.is_null());
+        gone.for_each(|b| _ = DestroyWindow(b));
+    }
+    redraw(window);
+}
+
 /// Shows the list that a button is in, with the focus on that one.
 fn switch(window: HWND, to: i32) {
     let button = |id| unsafe { GetDlgItem(window, id) };
-    let show = |on: bool, settings: bool| {
-        let ids = VIEW.with_borrow(|v| v.as_ref().unwrap().ids(settings));
+    let show = |on: bool, list: List| {
+        let ids = VIEW.with_borrow(|v| v.as_ref().unwrap().ids(list));
         ids.into_iter().for_each(|id| _ = unsafe { ShowWindow(button(id), if on { SW_SHOWNA } else { SW_HIDE }) });
     };
-    let settings = to >= FIRST_SETTING;
-    show(true, settings);
+    let list = line(to).0;
+    show(true, list);
     // Before the others are hidden, as that would take the focus away.
     unsafe { SetFocus(button(to)) };
-    show(false, !settings);
+    [List::Games, List::Settings, List::Mods].into_iter().filter(|l| *l != list).for_each(|l| show(false, l));
     SWITCHED.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
 }
 
@@ -592,12 +746,16 @@ fn back(window: HWND) {
     if just_switched() {
         return;
     }
-    if selected() >= FIRST_SETTING {
-        switch(window, FIRST + ITEMS.iter().position(|i| i.code == collections::SETTINGS).unwrap() as i32);
-        play(Sound::Cancel, false);
-    } else {
-        close(window, ITEMS.iter().position(|i| i.code == QUIT).unwrap());
-    }
+    let item = |code: i32| ITEMS.iter().position(|i| i.code == code).unwrap();
+    let from = match line(selected()).0 {
+        List::Games => return close(window, item(QUIT)),
+        // Starting a game would end the download halfway.
+        List::Mods if VIEW.with_borrow(|v| v.as_ref().unwrap().mods.busy()) => return,
+        List::Mods => MODS,
+        List::Settings => collections::SETTINGS,
+    };
+    switch(window, FIRST + item(from) as i32);
+    play(Sound::Cancel, false);
 }
 
 /// Does what the selected button is for.
@@ -606,18 +764,65 @@ fn pick(window: HWND) {
         return;
     }
     match line(selected()) {
-        (false, i) if ITEMS[i].code == collections::SETTINGS => open_settings(window),
-        (false, i) if ITEMS[i].code == QUIT => back(window),
-        (false, i) => close(window, i),
-        (true, BINDINGS) => original(window),
-        (true, BACK) => back(window),
-        (true, _) => change(window, true),
+        (List::Games, i) if ITEMS[i].code == collections::SETTINGS => open_settings(window),
+        (List::Games, i) if ITEMS[i].code == MODS => open_mods(window),
+        (List::Games, i) if ITEMS[i].code == QUIT => back(window),
+        (List::Games, i) => close(window, i),
+        (List::Settings, BINDINGS) => original(window),
+        (List::Settings, BACK) | (List::Mods, LEAVE) => back(window),
+        (List::Settings, _) | (List::Mods, GAME) => change(window, true),
+        (List::Mods, INSTALL) => {
+            let link = copied(window);
+            change_mods(window, |m| m.install(&link));
+        }
+        (List::Mods, UPDATE) => change_mods(window, Mods::update),
+        (List::Mods, i) => change_mods(window, |m| m.toggle(i - ABOVE)),
     }
+}
+
+/// The text on the clipboard, or nothing.
+fn copied(window: HWND) -> String {
+    const CF_UNICODETEXT: u32 = 13;
+    unsafe {
+        if OpenClipboard(window) == 0 {
+            return String::new();
+        }
+        let data = GetClipboardData(CF_UNICODETEXT);
+        let text = if data.is_null() { null() } else { GlobalLock(data).cast::<u16>().cast_const() };
+        let mut found = String::new();
+        if !text.is_null() {
+            let all = std::slice::from_raw_parts(text, GlobalSize(data) / 2);
+            found = String::from_utf16_lossy(all.split(|c| *c == 0).next().unwrap_or_default());
+            GlobalUnlock(data);
+        }
+        CloseClipboard();
+        found
+    }
+}
+
+fn change_mods(window: HWND, change: impl FnOnce(&mut Mods)) {
+    VIEW.with_borrow_mut(|v| change(&mut v.as_mut().unwrap().mods));
+    play(Sound::Click, false);
+    arrange(window);
 }
 
 fn change(window: HWND, forward: bool) {
     let id = selected();
-    let Some(setting) = SETTINGS.get(line(id).1) else { return };
+    let setting = match line(id) {
+        (List::Settings, i) => SETTINGS.get(i),
+        (List::Mods, GAME) => return change_mods(window, |m| m.change_game(forward)),
+        (List::Mods, i @ ABOVE..) => {
+            let to = VIEW.with_borrow_mut(|v| v.as_mut().unwrap().mods.shift(i - ABOVE, forward));
+            arrange(window);
+            // The focus goes with the mod, and that makes the sound.
+            if let Some(to) = to {
+                unsafe { SetFocus(GetDlgItem(window, FIRST_MOD + (ABOVE + to) as i32)) };
+            }
+            return;
+        }
+        _ => None,
+    };
+    let Some(setting) = setting else { return };
     let result = VIEW.with_borrow_mut(|v| v.as_mut().unwrap().config.as_mut().unwrap().change(setting, forward));
     match result {
         Ok(false) => (),
@@ -627,29 +832,33 @@ fn change(window: HWND, forward: bool) {
                 v.music.change(|m| m.volume = v.config.as_ref().map_or(1.0, Config::music));
             });
             play(Sound::Click, false);
-            let (title, value) = VIEW.with_borrow(|v| v.as_ref().unwrap().label(id));
+            let name = VIEW.with_borrow(|v| v.as_ref().unwrap().name(id));
             // Only screen readers see this.
-            unsafe { SetWindowTextW(GetDlgItem(window, id), wide(&format!("{title} {value}")).as_ptr()) };
+            unsafe { SetWindowTextW(GetDlgItem(window, id), name.as_ptr()) };
             redraw(window);
         }
         Err(e) => error(&e),
     }
 }
 
-/// A click on the left half of a value goes back.
+/// A click on the left half of a value goes back. A mod's switch is between its arrows, so there only those count.
 fn click(window: HWND, id: i32) {
-    if let (true, 0..BINDINGS) = line(id) {
+    if let Some((width, _)) = arrows(id) {
         let mut mouse = POINT { x: 0, y: 0 };
-        let middle = VIEW.with_borrow(|v| {
+        let is_mod = mod_line(id).is_some();
+        let (back, forward) = VIEW.with_borrow(|v| {
             let v = v.as_ref().unwrap();
-            let right = v.place(id).right - v.px(14.0);
-            (right - v.px(VALUE)..right - v.px(VALUE / 2.0), right)
+            let (right, part) = (v.place(id).right - v.px(14.0), v.px(if is_mod { width / 3.0 } else { width / 2.0 }));
+            let left = right - v.px(width);
+            (left..left + part, right - part..right)
         });
         unsafe {
             GetCursorPos(&mut mouse);
             ScreenToClient(window, &mut mouse);
         }
-        return change(window, !middle.0.contains(&mouse.x));
+        if !is_mod || back.contains(&mouse.x) || forward.contains(&mouse.x) {
+            return change(window, !back.contains(&mouse.x));
+        }
     }
     pick(window);
 }
@@ -671,14 +880,30 @@ unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                 (IDCANCEL, _) => back(window),
                 // The focus also comes back to the same button, when switching windows.
                 (id, BN_SETFOCUS) if id != selected() => {
-                    VIEW.with_borrow_mut(|v| v.as_mut().unwrap().selected = id);
-                    redraw(window);
+                    let scrolled = VIEW.with_borrow_mut(|v| {
+                        let v = v.as_mut().unwrap();
+                        v.selected = id;
+                        v.mods.forget_message();
+                        mod_line(id).is_some_and(|i| v.mods.show(i))
+                    });
+                    if scrolled { arrange(window) } else { redraw(window) }
                     play(if id < FIRST_SETTING { Sound::Cursor } else { Sound::Click }, false);
                 }
                 (id, BN_CLICKED) => click(window, id),
                 _ => (),
             },
             WM_TIMER => {
+                let (finished, newer) = VIEW.with_borrow_mut(|v| {
+                    let v = v.as_mut().unwrap();
+                    let newer = v.newer.try_recv().ok().flatten();
+                    v.update = newer.clone().or(v.update.take());
+                    (v.mods.finished(), newer.is_some())
+                });
+                if finished {
+                    arrange(window);
+                } else if newer {
+                    redraw(window);
+                }
                 // A controller that drops out for a moment hasn't let go of its buttons, otherwise they'd count again.
                 let press = buttons().and_then(|b| PAD.lock().unwrap().press(b, GetTickCount64()));
                 // Presses meant for another window must not reach this one behind it.
@@ -688,12 +913,12 @@ unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
                     let swapped = v.as_ref().unwrap().config.as_ref().is_some_and(Config::swapped);
                     if swapped { Press::Side } else { Press::Bottom }
                 });
-                let settings = selected() >= FIRST_SETTING;
+                let games = line(selected()).0 == List::Games;
                 match press {
                     Press::Up | Press::Down => _ = SetFocus(GetNextDlgTabItem(window, GetFocus(), (press == Press::Up) as i32)),
-                    Press::Left | Press::Right if settings => change(window, press == Press::Right),
+                    Press::Left | Press::Right if !games => change(window, press == Press::Right),
                     Press::Left | Press::Right => (),
-                    Press::Settings if !settings => open_settings(window),
+                    Press::Settings if games => open_settings(window),
                     Press::Settings => (),
                     p if p == confirm => pick(window),
                     _ => back(window),
@@ -701,8 +926,10 @@ unsafe extern "system" fn message(window: HWND, msg: u32, w: WPARAM, l: LPARAM) 
             }
             // How the arrow keys and Tab ask to move the focus. Only real dialogs do that by themselves.
             WM_NEXTDLGCTL => _ = SetFocus(if l != 0 { w as _ } else { GetNextDlgTabItem(window, GetFocus(), w as _) }),
-            WM_MOUSEWHEEL => {
-                if selected() >= FIRST_SETTING {
+            WM_MOUSEWHEEL => match line(selected()).0 {
+                List::Games => (),
+                List::Mods => _ = SetFocus(GetNextDlgTabItem(window, GetFocus(), ((w >> 16) as i16 > 0) as i32)),
+                List::Settings => {
                     // The controller or the keyboard can have moved the focus away from the setting under the mouse.
                     let mut mouse = POINT { x: 0, y: 0 };
                     GetCursorPos(&mut mouse);

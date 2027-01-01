@@ -136,7 +136,22 @@ counts from the next game you start. Each collection has its own settings, so wh
 other one, the next time that one starts. Settings you don't touch stay different if they were. The menu is as
 loud as "Master volume", "Music" and "Sound effects" are set, so turn "Music" down to 0 if you don't want any.
 
-"Ultrawide" there fills screens that aren't 16:9, in every game the menu starts except 0.2 Birth by Sleep. It's off
+"Mods" has the mods of every game the manager knows, in a list that takes the whole screen. Left and right on "Game" switch
+to another game. Changes count from the next time that game starts.
+
+- Select a mod to turn it on or off, and move it with left and right. The higher one wins, like in the manager.
+- "Update all" gets the newest version of every mod that came from GitHub.
+- "Install" gets the mod whose GitHub link you copied, as there's nowhere to type one. Mods can run programs, so only
+  install ones you trust.
+- While something is downloading you can't leave the list, as starting a game would stop it halfway.
+- "Set up", presets and removing mods are only in the manager. The menu says so when a game needs "Set up".
+- On Linux, a mod that is a link to another folder can only be turned on or off in the manager. The menu runs in Proton,
+  which would move the folder the link points at.
+
+The menu also looks for a new version of Keyhole when it opens, and says so at the bottom. Update it in the manager, and
+then select "Set up" there to update the menu too.
+
+"Ultrawide" in the settings fills screens that aren't 16:9, in every game the menu starts except 0.2 Birth by Sleep. It's off
 until you turn it on. It's [KH-Ultrawide](https://github.com/Zexyen/KH-Ultrawide), which is built into Keyhole, so you
 don't have to install it as a mod. Its page says what still looks wrong in which game.
 

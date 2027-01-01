@@ -77,6 +77,8 @@ pub struct Item {
 pub const ORIGINAL: i32 = -1;
 /// Opens the settings in this menu, so it isn't a number either.
 pub const SETTINGS: i32 = -2;
+/// The same for the mods.
+pub const MODS: i32 = -3;
 /// What's in the shared memory until something else is written, and closes the collection.
 pub const QUIT: i32 = 256;
 
@@ -96,7 +98,7 @@ const fn other(title: &'static str, note: &'static str, code: i32) -> Item {
 use Source::{Archive, Video};
 
 /// The music was found by recording the title screens and comparing that with every music file there is.
-pub static ITEMS: [Item; 12] = [
+pub static ITEMS: [Item; 13] = [
     game(HD15, "Kingdom Hearts Final Mix", 1, "khfm", 0x5b93f0, 0, Archive("dt", "kh1", 0x35281b8f20c5dceacb454c9b290cc704)),
     game(HD15, "Re:Chain of Memories", 2, "recom", 0xc9ccd6, 0, Archive("dt", "recom", 0x3563dea629b730768b66b3e2080ed80b)),
     game(HD15, "358/2 Days", ORIGINAL, "days", 0xf08468, 0, Archive("", "mare", 0x0b028309da680073f268ee0833b2aa19)),
@@ -108,6 +110,7 @@ pub static ITEMS: [Item; 12] = [
     // Its own music is in an encrypted archive, so this is what the original menu of HD 2.8 plays.
     game(HD28, "0.2 Birth by Sleep", 2, "bbs", 0x6fa8ff, 20, Archive("", "launcher28", 0x4cc8486c5da1537542b29cd30666d355)),
     game(HD28, "\u{3c7} Back Cover", ORIGINAL, "recoded", 0xb59cf5, 60, Video("STEAM/KH3D/Launcher/MOVIE/key_title01.mp4")),
+    other("Mods", "", MODS),
     other("Settings", "", SETTINGS),
     other("Original menu", "Key bindings, credits", ORIGINAL),
     other("Quit", "", QUIT),

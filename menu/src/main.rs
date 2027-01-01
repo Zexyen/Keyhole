@@ -6,6 +6,7 @@
 
 mod art;
 mod collections;
+mod modlist;
 mod music;
 mod pad;
 #[cfg(windows)]
